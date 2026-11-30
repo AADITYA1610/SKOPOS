@@ -124,3 +124,118 @@
 .stream-footnote {
   font-size: 0.85rem;
 }
+
+.integration-manager {
+  margin-top: 20px;
+}
+
+.integration-form {
+  margin-top: 20px;
+  padding: 20px;
+  border: 1px solid #334155;
+  border-radius: 12px;
+  background: rgba(15, 23, 42, 0.45);
+}
+
+.integration-form h3,
+.integration-list h3 {
+  margin: 0 0 16px;
+  color: #e5edf6;
+}
+
+.integration-form__grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+  gap: 14px;
+}
+
+.integration-form__grid label {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  color: #a5b5c9;
+  font-size: 0.9rem;
+}
+
+.integration-form__grid input,
+.integration-form__grid select,
+.integration-form__grid textarea {
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid #475569;
+  border-radius: 8px;
+  background: #101b2b;
+  color: #e5edf6;
+  font: inherit;
+}
+
+.integration-form__grid textarea {
+  resize: vertical;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+}
+
+.integration-form__wide {
+  grid-column: 1 / -1;
+}
+
+.integration-list {
+  margin-top: 26px;
+}
+
+.integration-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 16px;
+  padding: 16px 0;
+  border-bottom: 1px solid #334155;
+}
+
+.integration-item > div:first-child {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+}
+
+.integration-item > div:first-child span {
+  color: #a5b5c9;
+  overflow-wrap: anywhere;
+  font-size: 0.85rem;
+}
+
+.integration-item__error {
+  color: #ffb3b3 !important;
+}
+
+.integration-item__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: flex-end;
+}
+
+.integration-preview {
+  margin-top: 16px;
+  color: #e5edf6;
+}
+
+.integration-preview pre {
+  max-height: 260px;
+  overflow: auto;
+  padding: 14px;
+  border-radius: 8px;
+  background: #101b2b;
+  color: #a5b5c9;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 600px) {
+  .integration-item {
+    flex-direction: column;
+  }
+
+  .integration-item__actions {
+    justify-content: flex-start;
+  }
+}

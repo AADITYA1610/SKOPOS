@@ -1,38 +1,30 @@
 from src.stream_api import router as stream_router
+from src.integration_api import router as integration_router
+from src.integration_store import init_integrations_db
+from src.integration_connector import integration_poller
 from contextlib import asynccontextmanager
 import os
 import json
 import io
 
-import pandas as pd
 from fastapi import FastAPI, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
 
 from src.auth_api import activity_router, auth_router, init_auth_db
-from src.model_decision_engine import generate_model_decision_output
-from src.eda_engine import run_eda
-from src.preprocessing_planner import generate_preprocessing_plan
-from src.preprocessing_executor import apply_preprocessing_plan
-from src.model_evaluator import evaluate_model
-from src.task_inference import infer_task_type
-from src.model_recommender import recommend_model_family
-from src.dataset_analyzer import analyze_dataset
-from src.dashboard_generator import generate_dashboard
-from src.dashboard_payload import build_dashboard_payload
-from src.insight_generator import generate_insights
-from src.quality_engine import compute_dataset_quality
-from src.target_ranker import score_target_column
-from src.json_cleaner import clean_for_json
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_auth_db()
+    init_integrations_db()
+    await integration_poller.restore_enabled()
     yield
+    await integration_poller.shutdown()
 
 
 app = FastAPI(lifespan=lifespan)
 app.include_router(stream_router)
+app.include_router(integration_router)
 
 _cors = os.environ.get("CORS_ALLOW_ORIGINS", "http://localhost:5173")
 _cors_origins = [o.strip() for o in _cors.split(",") if o.strip()]
@@ -55,6 +47,8 @@ def root():
 
 
 def _read_csv_from_upload(contents):
+    import pandas as pd
+
     try:
         return pd.read_csv(io.StringIO(contents.decode("utf-8"))), None
     except Exception:
@@ -111,6 +105,9 @@ def _calculate_pipeline_change(before_eval, after_eval):
 
 @app.post("/analyze-dataset")
 async def analyze_dataset_endpoint(file: UploadFile = File(...)):
+    from src.json_cleaner import clean_for_json
+    from src.model_decision_engine import generate_model_decision_output
+
     contents = await file.read()
     df, error = _read_csv_from_upload(contents)
 
@@ -126,6 +123,11 @@ async def run_eda_endpoint(
     file: UploadFile = File(...),
     target_col: str = Form("")
 ):
+    from src.eda_engine import run_eda
+    from src.insight_generator import generate_insights
+    from src.json_cleaner import clean_for_json
+    from src.quality_engine import compute_dataset_quality
+
     contents = await file.read()
     df, error = _read_csv_from_upload(contents)
 
@@ -154,6 +156,10 @@ async def generate_preprocessing_plan_endpoint(
     model_family: str = Form(""),
     imputation_overrides: str = Form("{}"),
 ):
+    from src.eda_engine import run_eda
+    from src.json_cleaner import clean_for_json
+    from src.preprocessing_planner import generate_preprocessing_plan
+
     contents = await file.read()
     df, error = _read_csv_from_upload(contents)
 
@@ -186,6 +192,12 @@ async def execute_pipeline_endpoint(
     model_family: str = Form(...),
     imputation_overrides: str = Form("{}"),
 ):
+    from src.eda_engine import run_eda
+    from src.json_cleaner import clean_for_json
+    from src.model_evaluator import evaluate_model
+    from src.preprocessing_executor import apply_preprocessing_plan
+    from src.preprocessing_planner import generate_preprocessing_plan
+
     contents = await file.read()
     df, error = _read_csv_from_upload(contents)
 
@@ -269,6 +281,12 @@ async def recompute_decision(
     target_col: str = Form(...),
     task_type: str = Form("")
 ):
+    from src.dataset_analyzer import analyze_dataset
+    from src.json_cleaner import clean_for_json
+    from src.model_recommender import recommend_model_family
+    from src.target_ranker import score_target_column
+    from src.task_inference import infer_task_type
+
     contents = await file.read()
     df, error = _read_csv_from_upload(contents)
 
@@ -319,6 +337,9 @@ async def generate_dashboard_endpoint(
     file: UploadFile = File(...),
     target_col: str = Form("")
 ):
+    from src.dashboard_generator import generate_dashboard
+    from src.json_cleaner import clean_for_json
+
     contents = await file.read()
     df, error = _read_csv_from_upload(contents)
 
@@ -335,6 +356,9 @@ async def dashboard_data_endpoint(
     file: UploadFile = File(...),
     target_col: str = Form(""),
 ):
+    from src.dashboard_payload import build_dashboard_payload
+    from src.json_cleaner import clean_for_json
+
     contents = await file.read()
     df, error = _read_csv_from_upload(contents)
 
@@ -363,6 +387,8 @@ async def custom_chart_endpoint(
     group_col: str = Form(""),
     aggregation: str = Form("none"),
 ):
+    from src.json_cleaner import clean_for_json
+
     contents = await file.read()
     df, error = _read_csv_from_upload(contents)
 
@@ -400,6 +426,10 @@ async def chat_viz_endpoint(
     file: UploadFile = File(...),
     query: str = Form(...),
 ):
+    import pandas as pd
+
+    from src.json_cleaner import clean_for_json
+
     contents = await file.read()
     df, error = _read_csv_from_upload(contents)
 

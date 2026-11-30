@@ -17,14 +17,20 @@ def session_with_quality(session_id: str):
             detail="Stream session not found",
         ) from None
 
-    session["quality_summary"] = summarize_window(session["readings"])
+    session["quality_summary"] = summarize_window(
+        session["readings"],
+        generic=session["source_type"] == "api",
+    )
     return session
 
 
 @router.post("/sessions", status_code=201)
 def create_stream_session(settings: StreamSessionCreate):
     session = stream_store.create_session(settings)
-    session["quality_summary"] = summarize_window(session["readings"])
+    session["quality_summary"] = summarize_window(
+        session["readings"],
+        generic=session["source_type"] == "api",
+    )
     return session
 
 

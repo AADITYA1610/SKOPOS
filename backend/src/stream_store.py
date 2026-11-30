@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 from threading import Lock
 from uuid import uuid4
 
+from src.integration_models import NormalizedEvent
 from src.stream_models import SensorReading, StreamSessionCreate
 
 
@@ -35,15 +36,14 @@ class StreamStore:
             record = reading.model_dump(mode="json")
             record["received_at"] = datetime.now(timezone.utc).isoformat()
 
-            session["readings"].append(record)
-            session["total_received"] += 1
+            return self._append_record(session, record)
 
-            return {
-                "session_id": session_id,
-                "total_received": session["total_received"],
-                "window_count": len(session["readings"]),
-                "reading": record.copy(),
-            }
+    def add_event(self, session_id: str, event: NormalizedEvent):
+        with self._lock:
+            session = self._get_session(session_id)
+            record = event.model_dump(mode="json")
+            record["received_at"] = datetime.now(timezone.utc).isoformat()
+            return self._append_record(session, record)
 
     def get_session(self, session_id: str):
         with self._lock:
@@ -55,6 +55,17 @@ class StreamStore:
             raise KeyError("Stream session not found")
 
         return self._sessions[session_id]
+
+    def _append_record(self, session, record):
+        session["readings"].append(record)
+        session["total_received"] += 1
+
+        return {
+            "session_id": session["session_id"],
+            "total_received": session["total_received"],
+            "window_count": len(session["readings"]),
+            "reading": record.copy(),
+        }
 
     def _snapshot(self, session):
         return {

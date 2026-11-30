@@ -93,3 +93,17 @@ Watch the terminal for `[TADAA DEV OTP] to=... code=...` when you register.
 - Rotate **`TADAA_JWT_SECRET`** if leaked; all sessions invalidate.
 - Restrict **CORS** to your real frontend origin(s).
 - For Resend/SMTP, use **domain verification** and SPF/DKIM as your provider requires.
+
+## 6. User-configured API integrations
+
+The Live Stream page supports multiple user-owned JSON REST integrations. Each integration polls a `GET` endpoint, selects a JSON object or array, and maps each item into a generic SKOPOS event with an event ID, timezone-aware timestamp, source ID, numeric measurements, and optional attributes. Mapping paths use dot-separated object keys and numeric array indexes (for example `data.items` and `events.0.created_at`). A blank collection path treats the response object as one event.
+
+Supported authentication is none, a bearer token, or an API key in a request header. Authenticated integrations require HTTPS. Configure `SKOPOS_INTEGRATION_ENCRYPTION_KEY` before saving credentials. Generate a Fernet key with:
+
+```bash
+python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+```
+
+Keep the key in the deployment's secret manager, back it up securely, and retain the same key across restarts. Losing or rotating it without re-encrypting stored credentials prevents SKOPOS from decrypting existing credentials. API responses never return credential values. The test-connection operation fetches a sample without starting polling.
+
+Initial connector limits are a 5-second minimum and 1-hour maximum poll interval, 10-second request timeout, 1 MB JSON response, and 500 events per poll. Redirects and private/local network destinations are rejected. Integration definitions and encrypted credentials persist in the existing SQLite database; stream readings remain in process memory, so a restart clears readings and resumes enabled integrations with new stream sessions. Run one backend process for this in-memory polling/streaming version.

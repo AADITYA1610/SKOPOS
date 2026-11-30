@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   CartesianGrid,
   Line,
@@ -227,7 +227,7 @@ function LiveStreamPage() {
 
   const sources = [
     { id: "demo", label: "Demo stream", detail: "Available" },
-    { id: "api", label: "API", detail: "Planned" },
+    { id: "api", label: "REST API", detail: "Available" },
     { id: "sensor", label: "Sensor", detail: "Planned" },
   ];
 
@@ -236,8 +236,8 @@ function LiveStreamPage() {
       <header className="page__intro">
         <h1 className="page__title">Live Stream</h1>
         <p className="page__subtitle">
-          Receive successive readings and inspect quality in the latest
-          10 arrivals.
+          Receive successive readings and inspect recent data quality from a
+          demo or configured API source.
         </p>
       </header>
 
@@ -294,13 +294,13 @@ function LiveStreamPage() {
               </span>
             </div>
           </>
+        ) : source === "api" ? (
+          <ApiIntegrationManager />
         ) : (
           <p className="stream-description">
-            {source === "api"
-              ? "API connection is planned. Researchers will provide a source URL, any required credentials, and a refresh interval."
-              : "Sensor connection is planned. Devices or gateways will send readings to a configured ingestion URL."}
-            {" "}This connector is not implemented yet. Select Demo stream
-            to try the current prototype.
+            Sensor connection is planned. Devices or gateways will send
+            readings to a configured ingestion URL. Select Demo stream or API
+            to try an available source.
           </p>
         )}
 
@@ -525,6 +525,484 @@ function Metric({ label, value }) {
     <div className="card stream-metric">
       <span>{label}</span>
       <strong>{value}</strong>
+    </div>
+  );
+}
+
+function ApiIntegrationManager() {
+  const [integrations, setIntegrations] = useState([]);
+  const [active, setActive] = useState(null);
+  const [streamSession, setStreamSession] = useState(null);
+  const [formError, setFormError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [testResult, setTestResult] = useState(null);
+  const [editingId, setEditingId] = useState(null);
+  const [form, setForm] = useState({
+    name: "",
+    url: "",
+    interval_seconds: "30",
+    collection_path: "",
+    auth_mode: "none",
+    credential: "",
+    header_name: "X-API-Key",
+    event_id_path: "id",
+    timestamp_path: "timestamp",
+    source_id_path: "",
+    measurement_paths: '{"value":"value"}',
+    attribute_paths: "{}",
+  });
+
+  const loadIntegrations = useCallback(async () => {
+    try {
+      const { data } = await api.get("/integrations");
+      setIntegrations(data);
+      setActive((current) => {
+        if (!current) return null;
+        const latest = data.find(
+          (item) => item.integration_id === current.integration_id
+        );
+        return latest?.enabled ? latest : null;
+      });
+      setFormError("");
+    } catch (requestError) {
+      setFormError(getErrorMessage(requestError));
+    }
+  }, []);
+
+  useEffect(() => {
+    loadIntegrations();
+  }, [loadIntegrations]);
+
+  useEffect(() => {
+    if (!integrations.some((integration) => integration.enabled)) {
+      return undefined;
+    }
+
+    let cancelled = false;
+    let timer;
+    const refresh = async () => {
+      await loadIntegrations();
+      if (!cancelled) timer = setTimeout(refresh, 5000);
+    };
+    timer = setTimeout(refresh, 5000);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [integrations, loadIntegrations]);
+
+  const activeSessionId = active?.stream_session_id;
+  useEffect(() => {
+    if (!activeSessionId) {
+      setStreamSession(null);
+      return undefined;
+    }
+
+    let cancelled = false;
+    let timer;
+    async function refresh() {
+      try {
+        const { data } = await api.get(
+          `/streams/sessions/${activeSessionId}`
+        );
+        if (!cancelled) setStreamSession(data);
+      } catch (requestError) {
+        if (!cancelled) setFormError(getErrorMessage(requestError));
+      } finally {
+        if (!cancelled) timer = setTimeout(refresh, 2000);
+      }
+    }
+
+    refresh();
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [activeSessionId]);
+
+  function updateField(event) {
+    const { name, value } = event.target;
+    setForm((current) => ({ ...current, [name]: value }));
+  }
+
+  function buildConfig() {
+    let measurementPaths;
+    let attributePaths;
+    try {
+      measurementPaths = JSON.parse(form.measurement_paths);
+      attributePaths = JSON.parse(form.attribute_paths);
+    } catch {
+      throw new Error("Measurement and attribute mappings must be valid JSON objects.");
+    }
+    if (
+      !measurementPaths ||
+      typeof measurementPaths !== "object" ||
+      Array.isArray(measurementPaths) ||
+      !attributePaths ||
+      typeof attributePaths !== "object" ||
+      Array.isArray(attributePaths)
+    ) {
+      throw new Error("Measurement and attribute mappings must be JSON objects.");
+    }
+
+    return {
+      name: form.name,
+      url: form.url,
+      interval_seconds: Number(form.interval_seconds),
+      collection_path: form.collection_path,
+      auth: {
+        mode: form.auth_mode,
+        credential: form.auth_mode === "none" ? null : form.credential,
+        header_name: form.header_name,
+      },
+      mapping: {
+        event_id_path: form.event_id_path,
+        timestamp_path: form.timestamp_path,
+        source_id_path: form.source_id_path || null,
+        measurement_paths: measurementPaths,
+        attribute_paths: attributePaths,
+      },
+    };
+  }
+
+  async function testConnection(event) {
+    event.preventDefault();
+    setFormError("");
+    setNotice("");
+    try {
+      const { data } = await api.post("/integrations/test", buildConfig());
+      setTestResult(data);
+      setNotice(`Connection succeeded: ${data.event_count} event(s) mapped.`);
+    } catch (requestError) {
+      setFormError(
+        requestError.message === "Measurement and attribute mappings must be valid JSON objects."
+          || requestError.message === "Measurement and attribute mappings must be JSON objects."
+          ? requestError.message
+          : getErrorMessage(requestError)
+      );
+    }
+  }
+
+  async function saveIntegration(event) {
+    event.preventDefault();
+    setFormError("");
+    setNotice("");
+    try {
+      const config = buildConfig();
+      if (editingId) {
+        await api.put(`/integrations/${editingId}`, config);
+        setNotice("Integration updated.");
+      } else {
+        await api.post("/integrations", config);
+        setNotice("Integration saved.");
+      }
+      setEditingId(null);
+      setForm((current) => ({ ...current, credential: "" }));
+      setTestResult(null);
+      await loadIntegrations();
+    } catch (requestError) {
+      setFormError(
+        requestError.message.startsWith("Measurement and attribute mappings")
+          ? requestError.message
+          : getErrorMessage(requestError)
+      );
+    }
+  }
+
+  function editIntegration(integration) {
+    setEditingId(integration.integration_id);
+    setForm({
+      name: integration.name,
+      url: integration.url,
+      interval_seconds: String(integration.interval_seconds),
+      collection_path: integration.collection_path,
+      auth_mode: integration.auth.mode,
+      credential: "",
+      header_name: integration.auth.header_name,
+      event_id_path: integration.mapping.event_id_path,
+      timestamp_path: integration.mapping.timestamp_path,
+      source_id_path: integration.mapping.source_id_path || "",
+      measurement_paths: JSON.stringify(integration.mapping.measurement_paths, null, 2),
+      attribute_paths: JSON.stringify(integration.mapping.attribute_paths, null, 2),
+    });
+    setFormError("");
+    setNotice(
+      integration.auth.credential_configured
+        ? "Enter the credential again before saving this integration."
+        : ""
+    );
+    setTestResult(null);
+  }
+
+  async function toggleIntegration(integration) {
+    setFormError("");
+    try {
+      const action = integration.enabled ? "stop" : "start";
+      const { data } = await api.post(
+        `/integrations/${integration.integration_id}/${action}`
+      );
+      if (data.enabled) setActive(data);
+      else if (active?.integration_id === data.integration_id) setActive(null);
+      await loadIntegrations();
+    } catch (requestError) {
+      setFormError(getErrorMessage(requestError));
+    }
+  }
+
+  async function removeIntegration(integration) {
+    setFormError("");
+    try {
+      await api.delete(`/integrations/${integration.integration_id}`);
+      if (active?.integration_id === integration.integration_id) setActive(null);
+      if (editingId === integration.integration_id) setEditingId(null);
+      await loadIntegrations();
+    } catch (requestError) {
+      setFormError(getErrorMessage(requestError));
+    }
+  }
+
+  return (
+    <div className="integration-manager">
+      <p className="stream-description">
+        Connect multiple JSON REST APIs. Configure a JSON collection path and
+        map each source event into SKOPOS fields. Polling runs on the backend.
+      </p>
+
+      <form className="integration-form" onSubmit={saveIntegration}>
+        <h3>{editingId ? "Edit API integration" : "Add an API integration"}</h3>
+        <div className="integration-form__grid">
+          <label>
+            Name
+            <input name="name" value={form.name} onChange={updateField} required maxLength={100} />
+          </label>
+          <label>
+            Endpoint URL
+            <input name="url" type="url" value={form.url} onChange={updateField} required />
+          </label>
+          <label>
+            Poll interval (seconds)
+            <input
+              name="interval_seconds"
+              type="number"
+              min="5"
+              max="3600"
+              value={form.interval_seconds}
+              onChange={updateField}
+              required
+            />
+          </label>
+          <label>
+            JSON collection path
+            <input
+              name="collection_path"
+              value={form.collection_path}
+              onChange={updateField}
+              placeholder="data.items"
+            />
+          </label>
+          <label>
+            Authentication
+            <select name="auth_mode" value={form.auth_mode} onChange={updateField}>
+              <option value="none">None</option>
+              <option value="bearer">Bearer token</option>
+              <option value="api_key">API key header</option>
+            </select>
+          </label>
+          {form.auth_mode === "api_key" && (
+            <label>
+              API key header
+              <input name="header_name" value={form.header_name} onChange={updateField} />
+            </label>
+          )}
+          {form.auth_mode !== "none" && (
+            <label>
+              {form.auth_mode === "bearer" ? "Bearer token" : "API key"}
+              <input
+                name="credential"
+                type="password"
+                value={form.credential}
+                onChange={updateField}
+                autoComplete="new-password"
+                required
+              />
+            </label>
+          )}
+          <label>
+            Event ID path
+            <input name="event_id_path" value={form.event_id_path} onChange={updateField} required />
+          </label>
+          <label>
+            Timestamp path
+            <input name="timestamp_path" value={form.timestamp_path} onChange={updateField} required />
+          </label>
+          <label>
+            Source ID path (optional)
+            <input name="source_id_path" value={form.source_id_path} onChange={updateField} />
+          </label>
+          <label className="integration-form__wide">
+            Measurement mappings (JSON: SKOPOS name → source path)
+            <textarea
+              name="measurement_paths"
+              value={form.measurement_paths}
+              onChange={updateField}
+              rows={3}
+              spellCheck="false"
+            />
+          </label>
+          <label className="integration-form__wide">
+            Attribute mappings (JSON: SKOPOS name → source path)
+            <textarea
+              name="attribute_paths"
+              value={form.attribute_paths}
+              onChange={updateField}
+              rows={3}
+              spellCheck="false"
+            />
+          </label>
+        </div>
+        <div className="stream-controls">
+          <button type="submit" className="btn btn--primary">
+            {editingId ? "Save changes" : "Save integration"}
+          </button>
+          <button type="button" className="btn btn--ghost" onClick={testConnection}>
+            Test connection
+          </button>
+          {editingId && (
+            <button
+              type="button"
+              className="btn btn--ghost"
+              onClick={() => {
+                setEditingId(null);
+                setFormError("");
+                setNotice("");
+              }}
+            >
+              Cancel edit
+            </button>
+          )}
+        </div>
+      </form>
+
+      {formError && <p role="alert" className="stream-error">{formError}</p>}
+      {notice && <p role="status" className="stream-status">{notice}</p>}
+      {testResult && (
+        <div className="integration-preview">
+          <strong>Mapped sample events</strong>
+          <pre>{JSON.stringify(testResult.sample_events, null, 2)}</pre>
+        </div>
+      )}
+
+      <section className="integration-list">
+        <h3>Configured API sources</h3>
+        {integrations.length ? integrations.map((integration) => (
+          <article className="integration-item" key={integration.integration_id}>
+            <div>
+              <strong>{integration.name}</strong>
+              <span>{integration.url}</span>
+              <span>
+                {integration.status}
+                {integration.last_success
+                  ? ` · Last success ${new Date(integration.last_success).toLocaleTimeString()}`
+                  : ""}
+              </span>
+              {integration.last_error && (
+                <span className="integration-item__error">{integration.last_error}</span>
+              )}
+            </div>
+            <div className="integration-item__actions">
+              <button
+                type="button"
+                className="btn btn--ghost btn--small"
+                onClick={() => toggleIntegration(integration)}
+              >
+                {integration.enabled ? "Stop" : "Start"}
+              </button>
+              <button
+                type="button"
+                className="btn btn--ghost btn--small"
+                onClick={() => editIntegration(integration)}
+                disabled={integration.enabled}
+              >
+                Edit
+              </button>
+              <button
+                type="button"
+                className="btn btn--ghost btn--small"
+                onClick={() => removeIntegration(integration)}
+              >
+                Remove
+              </button>
+            </div>
+          </article>
+        )) : (
+          <p className="stream-description">No API integrations configured yet.</p>
+        )}
+      </section>
+
+      {active && streamSession && (
+        <section className="card section">
+          <h3 className="card__title">{active.name} · Live events</h3>
+          <div className="stream-metrics">
+            <Metric label="Total received" value={streamSession.total_received} />
+            <Metric label="Recent window" value={streamSession.window_count} />
+            <Metric
+              label="Completeness"
+              value={
+                streamSession.quality_summary?.completeness_percentage == null
+                  ? "—"
+                  : `${streamSession.quality_summary.completeness_percentage}%`
+              }
+            />
+          </div>
+          <GenericEventTable readings={streamSession.readings ?? []} />
+        </section>
+      )}
+    </div>
+  );
+}
+
+function GenericEventTable({ readings }) {
+  if (!readings.length) return <p>Waiting for the first API event.</p>;
+  const measurementNames = [...new Set(
+    readings.flatMap((reading) => Object.keys(reading.measurements ?? {}))
+  )];
+  const attributeNames = [...new Set(
+    readings.flatMap((reading) => Object.keys(reading.attributes ?? {}))
+  )];
+
+  return (
+    <div className="stream-table-wrap">
+      <table className="stream-table">
+        <thead>
+          <tr>
+            <th>Event</th>
+            <th>Source</th>
+            <th>Timestamp</th>
+            {measurementNames.map((name) => <th key={`m-${name}`}>{name}</th>)}
+            {attributeNames.map((name) => <th key={`a-${name}`}>{name}</th>)}
+          </tr>
+        </thead>
+        <tbody>
+          {[...readings].reverse().map((reading, index) => (
+            <tr key={`${reading.received_at}-${index}`}>
+              <td>{reading.event_id}</td>
+              <td>{reading.source_id}</td>
+              <td>{new Date(reading.timestamp).toLocaleString()}</td>
+              {measurementNames.map((name) => (
+                <td key={`m-${name}`}>{reading.measurements?.[name] ?? "Missing"}</td>
+              ))}
+              {attributeNames.map((name) => (
+                <td key={`a-${name}`}>
+                  {reading.attributes?.[name] == null
+                    ? "Missing"
+                    : String(reading.attributes[name])}
+                </td>
+              ))}
+            </tr>
+          ))}
+        </tbody>
+      </table>
     </div>
   );
 }
