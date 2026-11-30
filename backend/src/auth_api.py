@@ -33,7 +33,7 @@ DB_PATH = Path(__file__).resolve().parent.parent / "data" / "tadaa.db"
 
 auth_router = APIRouter(prefix="/auth", tags=["auth"])
 activity_router = APIRouter(prefix="/activity", tags=["activity"])
-security = HTTPBearer()
+security = HTTPBearer(auto_error=False)
 
 
 @contextmanager
@@ -195,8 +195,14 @@ def decode_token(token: str) -> dict:
 
 
 async def get_current_user(
-    credentials: HTTPAuthorizationCredentials = Depends(security),
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
 ) -> UserOut:
+    if credentials is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Not authenticated",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
     token = credentials.credentials
     try:
         payload = decode_token(token)

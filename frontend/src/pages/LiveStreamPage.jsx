@@ -9,6 +9,8 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
+import { Link, useLocation } from "react-router-dom";
+import { useAuth } from "../context/AuthContext";
 import { api } from "../api/client";
 import "./LiveStreamPage.css";
 
@@ -47,6 +49,10 @@ function waitForNextReading(signal) {
 
 function getErrorMessage(error) {
   const detail = error.response?.data?.detail;
+
+  if (error.response?.status === 401) {
+    return "Your session expired or is no longer valid. Sign in to manage API integrations.";
+  }
 
   if (typeof detail === "string") return detail;
 
@@ -530,6 +536,8 @@ function Metric({ label, value }) {
 }
 
 function ApiIntegrationManager() {
+  const { isAuthenticated, ready } = useAuth();
+  const location = useLocation();
   const [integrations, setIntegrations] = useState([]);
   const [active, setActive] = useState(null);
   const [streamSession, setStreamSession] = useState(null);
@@ -553,6 +561,7 @@ function ApiIntegrationManager() {
   });
 
   const loadIntegrations = useCallback(async () => {
+    if (!isAuthenticated) return;
     try {
       const { data } = await api.get("/integrations");
       setIntegrations(data);
@@ -567,14 +576,20 @@ function ApiIntegrationManager() {
     } catch (requestError) {
       setFormError(getErrorMessage(requestError));
     }
-  }, []);
+  }, [isAuthenticated]);
 
   useEffect(() => {
-    loadIntegrations();
-  }, [loadIntegrations]);
+    if (ready && isAuthenticated) {
+      loadIntegrations();
+    } else if (ready) {
+      setIntegrations([]);
+      setActive(null);
+      setStreamSession(null);
+    }
+  }, [ready, isAuthenticated, loadIntegrations]);
 
   useEffect(() => {
-    if (!integrations.some((integration) => integration.enabled)) {
+    if (!isAuthenticated || !integrations.some((integration) => integration.enabled)) {
       return undefined;
     }
 
@@ -590,11 +605,11 @@ function ApiIntegrationManager() {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [integrations, loadIntegrations]);
+  }, [isAuthenticated, integrations, loadIntegrations]);
 
   const activeSessionId = active?.stream_session_id;
   useEffect(() => {
-    if (!activeSessionId) {
+    if (!isAuthenticated || !activeSessionId) {
       setStreamSession(null);
       return undefined;
     }
@@ -619,7 +634,7 @@ function ApiIntegrationManager() {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [activeSessionId]);
+  }, [isAuthenticated, activeSessionId]);
 
   function updateField(event) {
     const { name, value } = event.target;
@@ -760,6 +775,47 @@ function ApiIntegrationManager() {
     } catch (requestError) {
       setFormError(getErrorMessage(requestError));
     }
+  }
+
+  if (!ready) {
+    return (
+      <div className="integration-manager">
+        <p role="status" className="stream-description">
+          Checking your sign-in…
+        </p>
+      </div>
+    );
+  }
+
+  if (!isAuthenticated) {
+    return (
+      <div className="integration-manager">
+        <div className="card section">
+          <h3 className="card__title">Sign in to manage REST API integrations</h3>
+          <p className="stream-description">
+            API integrations are private to your account. Sign in or create an
+            account to configure, test, and save a connector.
+          </p>
+          {formError && <p role="alert" className="stream-error">{formError}</p>}
+          <div className="stream-controls">
+            <Link
+              to="/login"
+              state={{ from: { pathname: location.pathname } }}
+              className="btn btn--primary"
+            >
+              Sign in
+            </Link>
+            <Link
+              to="/register"
+              state={{ from: { pathname: location.pathname } }}
+              className="btn btn--ghost"
+            >
+              Create account
+            </Link>
+          </div>
+        </div>
+      </div>
+    );
   }
 
   return (

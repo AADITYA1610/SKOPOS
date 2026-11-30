@@ -2,6 +2,33 @@
 
 This document summarizes how **email + OTP auth** is configured, how to **deploy** the stack, and how to move **persistent data** off a single server disk into managed cloud services.
 
+## Local development (Windows PowerShell)
+
+Run the backend from one terminal:
+
+```powershell
+Set-Location backend
+py -3.12 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+$env:TADAA_JWT_SECRET = (python -c "import secrets; print(secrets.token_urlsafe(32))")
+$env:TADAA_DEV_LOG_OTP = "1"
+uvicorn main:app --reload --host 127.0.0.1 --port 8000
+```
+
+Keep the JWT secret stable while the backend is running; changing it invalidates existing sessions. `TADAA_DEV_LOG_OTP=1` is for local development only and prints signup codes to the backend terminal.
+
+Run the frontend from a second terminal:
+
+```powershell
+Set-Location frontend
+npm ci
+$env:VITE_API_URL = "http://127.0.0.1:8000"
+npm run dev -- --host localhost
+```
+
+Open `http://localhost:5173`, then sign in or register. The default CORS origin already allows that frontend URL. To store external API credentials, also set a persistent `SKOPOS_INTEGRATION_ENCRYPTION_KEY` in the backend process environment; generate a Fernet key with `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"` and keep the same key across restarts. A GitHub Public Events integration uses external API authentication mode **None** and does not require this encryption key.
+
 ## 1. Email + OTP (how it works)
 
 1. **Request code** — `POST /auth/signup/request-otp` with `{ "email": "..." }`  

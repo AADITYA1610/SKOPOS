@@ -1,16 +1,17 @@
 import json
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from cryptography.fernet import Fernet
 
 from src import auth_api
-from src.auth_api import UserOut, get_current_user
+from src.auth_api import UserOut, activity_router, auth_router, get_current_user
 from src.integration_connector import (
     IntegrationFetchError,
     _validate_destination,
@@ -19,12 +20,13 @@ from src.integration_connector import (
     resolve_path,
 )
 from src.integration_api import router as integration_router
-from src.integration_models import IntegrationConfig
+from src.integration_models import IntegrationConfig, NormalizedEvent
 from src.integration_store import (
     CredentialEncryptionUnavailable,
     IntegrationStore,
     init_integrations_db,
 )
+from src.stream_api import router as stream_router
 from src.stream_quality import summarize_window
 
 
@@ -334,6 +336,192 @@ class IntegrationPersistenceTests(unittest.TestCase):
                 ).status_code,
                 404,
             )
+
+
+class IntegrationAuthenticationTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.db_patch = patch.object(
+            auth_api, "DB_PATH", Path(self.temp_dir.name) / "auth.db"
+        )
+        self.db_patch.start()
+        self.env_patch = patch.dict(
+            os.environ,
+            {"SKOPOS_INTEGRATION_ENCRYPTION_KEY": Fernet.generate_key().decode()},
+        )
+        self.env_patch.start()
+        auth_api.init_auth_db()
+        init_integrations_db()
+
+        self.app = FastAPI()
+        self.app.include_router(auth_router)
+        self.app.include_router(activity_router)
+        self.app.include_router(integration_router)
+        self.app.include_router(stream_router)
+        self.client_context = TestClient(self.app)
+        self.client = self.client_context.__enter__()
+
+    def tearDown(self):
+        self.client_context.__exit__(None, None, None)
+        self.env_patch.stop()
+        self.db_patch.stop()
+        self.temp_dir.cleanup()
+
+    def test_integration_routes_reject_missing_invalid_and_expired_tokens(self):
+        config = build_config().model_dump(mode="json")
+        self.assertEqual(self.client.get("/integrations").status_code, 401)
+        self.assertEqual(
+            self.client.post("/integrations", json=config).status_code, 401
+        )
+        self.assertEqual(
+            self.client.post("/integrations/test", json=config).status_code, 401
+        )
+
+        invalid_headers = {"Authorization": "Bearer not-a-jwt"}
+        self.assertEqual(
+            self.client.get("/integrations", headers=invalid_headers).status_code,
+            401,
+        )
+
+        with patch.object(auth_api, "ACCESS_TOKEN_EXPIRE_DAYS", -1):
+            expired_token = auth_api.create_access_token(1, "owner@example.test")
+        expired_headers = {"Authorization": f"Bearer {expired_token}"}
+        self.assertEqual(
+            self.client.get("/integrations", headers=expired_headers).status_code,
+            401,
+        )
+
+    def test_login_restores_protected_integration_test_save_and_poll_workflow(self):
+        registration = self.client.post(
+            "/auth/register",
+            json={"username": "owner", "password": "valid-password-123"},
+        )
+        self.assertEqual(registration.status_code, 200)
+
+        login = self.client.post(
+            "/auth/login",
+            json={"email": "owner", "password": "valid-password-123"},
+        )
+        self.assertEqual(login.status_code, 200)
+        token = login.json()["access_token"]
+        headers = {"Authorization": f"Bearer {token}"}
+
+        me = self.client.get("/auth/me", headers=headers)
+        self.assertEqual(me.status_code, 200)
+        self.assertEqual(me.json()["username"], "owner")
+        self.assertEqual(self.client.get("/integrations", headers=headers).json(), [])
+
+        event = NormalizedEvent(
+            event_id="github-event-1",
+            timestamp="2026-11-30T06:24:00Z",
+            source_id="123",
+            attributes={
+                "event_type": "PushEvent",
+                "actor": "octocat",
+                "repository": "octocat/hello-world",
+            },
+        )
+        config = {
+            "name": "GitHub Public Events",
+            "url": "https://api.github.com/events?per_page=5",
+            "interval_seconds": 5,
+            "collection_path": "",
+            "auth": {"mode": "none"},
+            "mapping": {
+                "event_id_path": "id",
+                "timestamp_path": "created_at",
+                "source_id_path": "repo.id",
+                "measurement_paths": {},
+                "attribute_paths": {
+                    "event_type": "type",
+                    "actor": "actor.login",
+                    "repository": "repo.name",
+                },
+            },
+        }
+        with patch(
+            "src.integration_api.fetch_events",
+            new=AsyncMock(return_value=[event]),
+        ):
+            tested = self.client.post(
+                "/integrations/test", json=config, headers=headers
+            )
+        self.assertEqual(tested.status_code, 200)
+        self.assertEqual(tested.json()["event_count"], 1)
+        self.assertEqual(
+            tested.json()["sample_events"][0]["attributes"]["actor"], "octocat"
+        )
+
+        saved = self.client.post("/integrations", json=config, headers=headers)
+        self.assertEqual(saved.status_code, 201)
+        integration = saved.json()
+        self.assertEqual(integration["name"], "GitHub Public Events")
+        self.assertEqual(
+            self.client.get("/integrations", headers=headers).json()[0][
+                "integration_id"
+            ],
+            integration["integration_id"],
+        )
+
+        with patch(
+            "src.integration_connector.fetch_events",
+            new=AsyncMock(return_value=[event]),
+        ):
+            started = self.client.post(
+                f"/integrations/{integration['integration_id']}/start",
+                headers=headers,
+            )
+            self.assertEqual(started.status_code, 200)
+            session_id = started.json()["stream_session_id"]
+            for _ in range(10):
+                session = self.client.get(f"/streams/sessions/{session_id}").json()
+                if session["readings"]:
+                    break
+                time.sleep(0.02)
+            self.assertEqual(session["total_received"], 1)
+            self.assertEqual(
+                session["readings"][0]["attributes"]["repository"],
+                "octocat/hello-world",
+            )
+            stopped = self.client.post(
+                f"/integrations/{integration['integration_id']}/stop",
+                headers=headers,
+            )
+        self.assertEqual(stopped.status_code, 200)
+        self.assertFalse(stopped.json()["enabled"])
+        self.assertEqual(
+            self.client.post(
+                f"/integrations/{integration['integration_id']}/start"
+            ).status_code,
+            401,
+        )
+
+    def test_authenticated_test_rejects_invalid_urls_and_mapping_shapes(self):
+        registration = self.client.post(
+            "/auth/register",
+            json={"username": "owner", "password": "valid-password-123"},
+        )
+        headers = {"Authorization": f"Bearer {registration.json()['access_token']}"}
+        config = build_config().model_dump(mode="json")
+
+        invalid_url = {**config, "url": "file:///etc/passwd"}
+        self.assertEqual(
+            self.client.post(
+                "/integrations/test", json=invalid_url, headers=headers
+            ).status_code,
+            422,
+        )
+
+        malformed_mapping = {
+            **config,
+            "mapping": {**config["mapping"], "attribute_paths": []},
+        }
+        self.assertEqual(
+            self.client.post(
+                "/integrations/test", json=malformed_mapping, headers=headers
+            ).status_code,
+            422,
+        )
 
 
 class AppStartupTests(unittest.TestCase):

@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Link, useNavigate } from "react-router-dom";
+import { Link, useLocation, useNavigate } from "react-router-dom";
 import { useAuth } from "../context/AuthContext";
 
 const STEPS = { EMAIL: 1, CODE: 2, PASSWORD: 3 };
@@ -7,6 +7,8 @@ const STEPS = { EMAIL: 1, CODE: 2, PASSWORD: 3 };
 function RegisterPage() {
   const { requestSignupOtp, verifySignupOtp, completeSignup } = useAuth();
   const navigate = useNavigate();
+  const location = useLocation();
+  const from = location.state?.from?.pathname || "/analyze";
 
   const [step, setStep] = useState(STEPS.EMAIL);
   const [email, setEmail] = useState("");
@@ -62,7 +64,7 @@ function RegisterPage() {
     setLoading(true);
     try {
       await completeSignup(signupToken, password);
-      navigate("/analyze", { replace: true });
+      navigate(from, { replace: true });
     } catch (err) {
       const d = err.response?.data?.detail;
       setError(typeof d === "string" ? d : "Could not create account.");
@@ -196,7 +198,7 @@ function RegisterPage() {
         )}
 
         <p className="auth-card__footer">
-          Already have an account? <Link to="/login">Sign in</Link>
+          Already have an account? <Link to="/login" state={location.state}>Sign in</Link>
         </p>
         <p className="auth-card__footer">
           <Link to="/">Back to home</Link>

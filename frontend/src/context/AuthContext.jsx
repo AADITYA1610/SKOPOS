@@ -12,29 +12,45 @@ const AuthContext = createContext(null);
 
 export function AuthProvider({ children }) {
   const [user, setUser] = useState(null);
-  const [ready, setReady] = useState(false);
+  const [ready, setReady] = useState(
+    () =>
+      typeof localStorage === "undefined" ||
+      !localStorage.getItem("tadaa_token")
+  );
 
   useEffect(() => {
     const token = initApiAuth();
-    if (!token) {
-      setUser(null);
-      setReady(true);
-      return;
-    }
+    if (!token) return;
     api
       .get("/auth/me")
       .then((res) => setUser(res.data))
-      .catch(() => {
-        setAuthToken(null);
+      .catch((error) => {
+        if (error.response?.status === 401) {
+          setAuthToken(null);
+        }
         setUser(null);
       })
       .finally(() => setReady(true));
   }, []);
 
+  useEffect(() => {
+    const handleExpiredSession = () => setUser(null);
+    window.addEventListener("tadaa:auth-expired", handleExpiredSession);
+    return () =>
+      window.removeEventListener("tadaa:auth-expired", handleExpiredSession);
+  }, []);
+
   const login = useCallback(async (email, password) => {
     const { data } = await api.post("/auth/login", { email, password });
     setAuthToken(data.access_token);
-    const me = await api.get("/auth/me");
+    let me;
+    try {
+      me = await api.get("/auth/me");
+    } catch (error) {
+      setAuthToken(null);
+      setUser(null);
+      throw error;
+    }
     setUser(me.data);
     try {
       await api.post("/activity", { action: "login", detail: {} });
@@ -59,7 +75,14 @@ export function AuthProvider({ children }) {
       password,
     });
     setAuthToken(data.access_token);
-    const me = await api.get("/auth/me");
+    let me;
+    try {
+      me = await api.get("/auth/me");
+    } catch (error) {
+      setAuthToken(null);
+      setUser(null);
+      throw error;
+    }
     setUser(me.data);
     try {
       await api.post("/activity", {
@@ -118,6 +141,7 @@ export function AuthProvider({ children }) {
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }
 
+// eslint-disable-next-line react-refresh/only-export-components
 export function useAuth() {
   const ctx = useContext(AuthContext);
   if (!ctx) {
