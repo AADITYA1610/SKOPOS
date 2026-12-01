@@ -38,6 +38,7 @@ email-validator>=2.0.0
 # 🔥 ADDED (IMPORTANT FOR YOUR PROJECT)
 scipy>=1.13.0
 scikit-learn>=1.5.0
+pyarrow>=17.0.0
 # Visualization
 seaborn>=0.13.0
 groq

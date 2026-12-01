@@ -153,12 +153,23 @@ class PreprocessingConfig(BaseModel):
     deduplicate: bool = True
     deduplication_window: int = Field(default=10000, ge=1, le=100000)
 
+
+class TimeSeriesConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    frequency_seconds: int | None = Field(default=None, ge=1, le=31_536_000)
+    aggregation: Literal["mean", "median", "sum", "min", "max", "last"] = "mean"
+    interpolation: Literal["none", "forward_fill"] = "none"
+    interpolation_limit: int = Field(default=1, ge=1, le=1000)
+
+
 class IntegrationConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     name: str = Field(min_length=1, max_length=100)
     url: str = Field(min_length=1, max_length=2048)
     method: Literal["GET", "POST"] = "GET"
+    collection_format: Literal["records", "columnar"] = "records"
     request_headers: dict[str, str] = Field(default_factory=dict, max_length=50)
     query_params: dict[str, str] = Field(default_factory=dict, max_length=50)
     request_body: dict[str, Any] | list[Any] | None = None
@@ -170,6 +181,7 @@ class IntegrationConfig(BaseModel):
     auth: IntegrationAuth = Field(default_factory=IntegrationAuth)
     mapping: EventMapping
     preprocessing: PreprocessingConfig = Field(default_factory=PreprocessingConfig)
+    time_series: TimeSeriesConfig = Field(default_factory=TimeSeriesConfig)
 
     @field_validator("name")
     @classmethod

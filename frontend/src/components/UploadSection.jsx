@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useAnalysis } from "../context/AnalysisContext";
 import { useAuth } from "../context/AuthContext";
 import { api } from "../api/client";
@@ -30,14 +30,18 @@ function PreviewTable({ rows, maxRows }) {
 }
 
 function UploadSection({ compact = false }) {
-  const { setFile, setDatasetDecision, resetAfterNewUpload } = useAnalysis();
+  const { file, setFile, setDatasetDecision, resetAfterNewUpload } = useAnalysis();
   const { logActivity } = useAuth();
 
-  const [selectedFile, setSelectedFile] = useState(null);
+  const [selectedFile, setSelectedFile] = useState(file);
   const [datasetInfo, setDatasetInfo] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
   const [previewOpen, setPreviewOpen] = useState(false);
+
+  useEffect(() => {
+    if (file) setSelectedFile(file);
+  }, [file]);
 
   const handleFileChange = (e) => {
     const f = e.target.files[0];
@@ -89,7 +93,6 @@ function UploadSection({ compact = false }) {
   };
 
   const previewRows = datasetInfo?.preview_rows;
-  const columnSummary = datasetInfo?.column_summary;
 
   return (
     <section className={`section ${compact ? "section--compact" : ""}`}>

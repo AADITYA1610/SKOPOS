@@ -29,6 +29,10 @@ class PreprocessingState:
         self.schema = None
 
 
+def numeric_history_key(source_id, field):
+    return source_id, field
+
+
 def _is_missing(value):
     return value is None or (isinstance(value, float) and math.isnan(value))
 
@@ -239,9 +243,10 @@ def process_event(
             issues.append({"type": "missing_value", "field": field, "section": section})
             if preprocessing.enabled and rule.missing_strategy not in ("flag", "leave"):
                 replacement = None
-                history = state.numeric_history[field]
+                history_key = numeric_history_key(event.source_id, field)
+                history = state.numeric_history[history_key]
                 if rule.missing_strategy == "forward_fill":
-                    replacement = state.last_valid.get(field)
+                    replacement = state.last_valid.get(history_key)
                 elif rule.missing_strategy == "rolling_mean" and history:
                     replacement = statistics.fmean(history)
                 elif rule.missing_strategy == "rolling_median" and history:
@@ -305,7 +310,8 @@ def process_event(
                     }
                 )
             value = converted
-            history = state.numeric_history[field]
+            history_key = numeric_history_key(event.source_id, field)
+            history = state.numeric_history[history_key]
             outlier, reason = _outlier(
                 value, history, rule, preprocessing.rolling_window_size
             )
@@ -343,7 +349,7 @@ def process_event(
                 history.append(value)
                 while len(history) > preprocessing.rolling_window_size:
                     history.popleft()
-                state.last_valid[field] = value
+                state.last_valid[history_key] = value
         elif rule.value_type == "categorical":
             is_scalar = _value_is_valid(value, rule)
             if not is_scalar:

@@ -14,7 +14,11 @@ import httpx
 
 from src.integration_models import IntegrationConfig, NormalizedEvent
 from src.integration_store import integration_store
-from src.realtime_preprocessor import PreprocessingState, process_event
+from src.realtime_preprocessor import (
+    PreprocessingState,
+    numeric_history_key,
+    process_event,
+)
 from src.stream_models import StreamSessionCreate
 from src.stream_store import stream_store
 
@@ -172,6 +176,29 @@ def _flatten_collection(value):
     return flattened
 
 
+def _columnar_records(value):
+    if not isinstance(value, dict):
+        raise IntegrationFetchError(
+            "Columnar collection path must resolve to a JSON object of arrays"
+        )
+    columns = {key: item for key, item in value.items() if isinstance(item, list)}
+    if not columns:
+        raise IntegrationFetchError("Columnar collection has no array fields")
+    lengths = {len(column) for column in columns.values()}
+    if len(lengths) != 1:
+        raise IntegrationFetchError(
+            "Columnar collection arrays must have matching lengths"
+        )
+    count = lengths.pop()
+    return [
+        {
+            key: column[index] if isinstance(column, list) else column
+            for key, column in value.items()
+        }
+        for index in range(count)
+    ]
+
+
 def normalize_item(
     item,
     config: IntegrationConfig,
@@ -290,7 +317,12 @@ def _sanitize_preview(value, secrets_to_redact=()):
     return value
 
 
-async def fetch_response(config: IntegrationConfig, credential: str | None = None):
+async def fetch_response(
+    config: IntegrationConfig,
+    credential: str | None = None,
+    *,
+    transport=None,
+):
     _validate_destination(config.url)
     headers = {"Accept": "application/json", **config.request_headers}
     params = dict(config.query_params)
@@ -307,10 +339,15 @@ async def fetch_response(config: IntegrationConfig, credential: str | None = Non
             headers[config.auth.header_name] = credential
 
     try:
+        client_options = {
+            "timeout": REQUEST_TIMEOUT_SECONDS,
+            "follow_redirects": False,
+            "trust_env": False,
+        }
+        if transport is not None:
+            client_options["transport"] = transport
         async with httpx.AsyncClient(
-            timeout=REQUEST_TIMEOUT_SECONDS,
-            follow_redirects=False,
-            trust_env=False,
+            **client_options,
         ) as client:
             if config.request_body is not None:
                 headers.setdefault("Content-Type", "application/json")
@@ -366,7 +403,9 @@ async def fetch_response(config: IntegrationConfig, credential: str | None = Non
         raise IntegrationFetchError("Integration endpoint did not return valid JSON") from exc
 
     collection = resolve_path(payload, config.collection_path)
-    if isinstance(collection, dict):
+    if config.collection_format == "columnar":
+        collection = _columnar_records(collection)
+    elif isinstance(collection, dict):
         collection = [collection]
     if not isinstance(collection, list):
         raise IntegrationFetchError("Collection path must resolve to a JSON object or array")
@@ -432,7 +471,40 @@ def _config_from_record(record):
         },
         mapping=record["mapping"],
         preprocessing=record.get("preprocessing", {}),
+        collection_format=record.get("collection_format", "records"),
+        time_series=record.get("time_series", {}),
     )
+
+
+def restore_preprocessing_state(record, history_rows):
+    state = PreprocessingState()
+    state.schema = record.get("schema") or None
+    preprocessing = record.get("preprocessing", {})
+    window_size = preprocessing.get("rolling_window_size", 20)
+    for history_row in history_rows:
+        event = history_row["processed_event"]
+        source_id = history_row.get("source_id", event.get("source_id", record["name"]))
+        for field, rule in preprocessing.get("fields", {}).items():
+            if rule.get("value_type") != "numeric":
+                continue
+            measurements = event.get(
+                "processed_measurements", event.get("measurements", {})
+            )
+            attributes = event.get(
+                "processed_attributes", event.get("attributes", {})
+            )
+            value = measurements[field] if field in measurements else attributes.get(field)
+            if (
+                isinstance(value, (int, float))
+                and not isinstance(value, bool)
+                and math.isfinite(value)
+            ):
+                key = numeric_history_key(source_id, field)
+                state.numeric_history[key].append(float(value))
+                while len(state.numeric_history[key]) > window_size:
+                    state.numeric_history[key].popleft()
+                state.last_valid[key] = float(value)
+    return state
 
 
 class IntegrationPoller:
@@ -495,7 +567,17 @@ class IntegrationPoller:
             session_id = session["session_id"]
 
         integration_store.set_enabled(integration_id, True, session_id)
-        self._states.setdefault(integration_id, PreprocessingState())
+        if integration_id not in self._states:
+            window_size = record.get("preprocessing", {}).get(
+                "rolling_window_size", 20
+            )
+            history = integration_store.get_polling_history(
+                integration_id,
+                min(max(window_size * 10, window_size), 10000),
+            )
+            self._states[integration_id] = restore_preprocessing_state(
+                record, history
+            )
         task = asyncio.create_task(self._run(integration_id, session_id))
         self._tasks[integration_id] = task
         return record, session_id
@@ -559,7 +641,7 @@ class IntegrationPoller:
                 raw_scores = []
                 processed_scores = []
                 latest_schema = {}
-                for event in batch["events"]:
+                for event in sorted(batch["events"], key=lambda item: item.timestamp):
                     duplicate = config.preprocessing.deduplicate and (
                         integration_store.has_recent_event(
                             integration_id,

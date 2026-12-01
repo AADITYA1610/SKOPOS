@@ -99,6 +99,12 @@
   margin-top: 18px;
 }
 
+.stream-dataset-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr));
+  gap: 20px;
+}
+
 .stream-table {
   width: 100%;
   border-collapse: collapse;

@@ -93,6 +93,108 @@ def init_integrations_db():
         )
         conn.execute(
             """
+            CREATE TABLE IF NOT EXISTS integration_observations (
+                record_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                integration_id TEXT NOT NULL,
+                observation_key TEXT NOT NULL,
+                event_id TEXT NOT NULL,
+                event_timestamp TEXT NOT NULL,
+                source_id TEXT NOT NULL,
+                ingested_at TEXT NOT NULL,
+                raw_event_json TEXT NOT NULL,
+                normalized_event_json TEXT NOT NULL,
+                processed_event_json TEXT NOT NULL,
+                transformations_json TEXT NOT NULL,
+                quality_json TEXT NOT NULL,
+                UNIQUE (integration_id, observation_key),
+                FOREIGN KEY (integration_id) REFERENCES integrations(integration_id)
+                    ON DELETE CASCADE
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_integration_observations_time
+            ON integration_observations(integration_id, event_timestamp, record_id)
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS integration_poll_history (
+                poll_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                integration_id TEXT NOT NULL,
+                polled_at TEXT NOT NULL,
+                metrics_json TEXT NOT NULL,
+                FOREIGN KEY (integration_id) REFERENCES integrations(integration_id)
+                    ON DELETE CASCADE
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS integration_migrations (
+                version TEXT PRIMARY KEY,
+                applied_at TEXT NOT NULL
+            )
+            """
+        )
+        migration = conn.execute(
+            """
+            SELECT 1 FROM integration_migrations
+            WHERE version = 'persistent-tabular-observations-v1'
+            """
+        ).fetchone()
+        if not migration:
+            legacy_rows = conn.execute(
+                """
+                SELECT integration_id, event_id, ingested_at, raw_event_json,
+                    normalized_event_json, processed_event_json,
+                    transformations_json, quality_json
+                FROM integration_events
+                WHERE is_duplicate = 0
+                ORDER BY record_id
+                """
+            ).fetchall()
+            for row in legacy_rows:
+                event = json.loads(row["normalized_event_json"])
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO integration_observations (
+                        integration_id, observation_key, event_id,
+                        event_timestamp, source_id, ingested_at,
+                        raw_event_json, normalized_event_json,
+                        processed_event_json, transformations_json, quality_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        row["integration_id"],
+                        row["event_id"],
+                        row["event_id"],
+                        event["timestamp"],
+                        event["source_id"],
+                        row["ingested_at"],
+                        row["raw_event_json"],
+                        row["normalized_event_json"],
+                        row["processed_event_json"],
+                        row["transformations_json"],
+                        row["quality_json"],
+                    ),
+                )
+            conn.execute(
+                """
+                INSERT INTO integration_migrations (version, applied_at)
+                VALUES ('persistent-tabular-observations-v1', ?)
+                """,
+                (datetime.now(timezone.utc).isoformat(),),
+            )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_integration_poll_history_recent
+            ON integration_poll_history(integration_id, poll_id DESC)
+            """
+        )
+        conn.execute(
+            """
             CREATE INDEX IF NOT EXISTS idx_integration_events_recent
             ON integration_events(integration_id, record_id DESC)
             """
@@ -235,6 +337,27 @@ class IntegrationStore:
 
     def delete(self, owner_id: int, integration_id: str):
         with get_db() as conn:
+            owner = conn.execute(
+                """
+                SELECT 1 FROM integrations
+                WHERE integration_id = ? AND owner_id = ?
+                """,
+                (integration_id, owner_id),
+            ).fetchone()
+            if not owner:
+                raise KeyError("Integration not found")
+            conn.execute(
+                "DELETE FROM integration_observations WHERE integration_id = ?",
+                (integration_id,),
+            )
+            conn.execute(
+                "DELETE FROM integration_poll_history WHERE integration_id = ?",
+                (integration_id,),
+            )
+            conn.execute(
+                "DELETE FROM integration_events WHERE integration_id = ?",
+                (integration_id,),
+            )
             cur = conn.execute(
                 "DELETE FROM integrations WHERE integration_id = ? AND owner_id = ?",
                 (integration_id, owner_id),
@@ -286,19 +409,16 @@ class IntegrationStore:
         deduplication_window: int,
     ) -> bool:
         event_data = event.model_dump(mode="json")
-        event_data["duplicate"] = False
         with get_db() as conn:
             is_duplicate = False
             if deduplicate:
                 prior = conn.execute(
                     """
-                    SELECT 1 FROM (
-                        SELECT event_id FROM integration_events
-                        WHERE integration_id = ?
-                        ORDER BY record_id DESC LIMIT ?
-                    ) WHERE event_id = ?
+                    SELECT 1 FROM integration_observations
+                    WHERE integration_id = ? AND event_id = ?
+                    LIMIT 1
                     """,
-                    (integration_id, deduplication_window, event.event_id),
+                    (integration_id, event.event_id),
                 ).fetchone()
                 is_duplicate = prior is not None
             event_data["duplicate"] = is_duplicate
@@ -332,6 +452,40 @@ class IntegrationStore:
                     json.dumps(event.quality, separators=(",", ":"), default=str),
                 ),
             )
+            if not is_duplicate:
+                observation_key = event.event_id if deduplicate else str(uuid4())
+                conn.execute(
+                    """
+                    INSERT INTO integration_observations (
+                        integration_id, observation_key, event_id,
+                        event_timestamp, source_id, ingested_at,
+                        raw_event_json, normalized_event_json,
+                        processed_event_json, transformations_json, quality_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        integration_id,
+                        observation_key,
+                        event.event_id,
+                        event.timestamp.isoformat(),
+                        event.source_id,
+                        event.ingested_at.isoformat(),
+                        json.dumps(event.raw_event, separators=(",", ":"), default=str),
+                        event_json,
+                        json.dumps(
+                            {
+                                "measurements": event.processed_measurements,
+                                "attributes": event.processed_attributes,
+                            },
+                            separators=(",", ":"),
+                            default=str,
+                        ),
+                        json.dumps(
+                            event.transformations, separators=(",", ":"), default=str
+                        ),
+                        json.dumps(event.quality, separators=(",", ":"), default=str),
+                    ),
+                )
             conn.execute(
                 """
                 DELETE FROM integration_events
@@ -346,16 +500,15 @@ class IntegrationStore:
         return not is_duplicate
 
     def has_recent_event(self, integration_id: str, event_id: str, window: int):
+        del window
         with get_db() as conn:
             row = conn.execute(
                 """
-                SELECT 1 FROM (
-                    SELECT event_id FROM integration_events
-                    WHERE integration_id = ?
-                    ORDER BY record_id DESC LIMIT ?
-                ) WHERE event_id = ?
+                SELECT 1 FROM integration_observations
+                WHERE integration_id = ? AND event_id = ?
+                LIMIT 1
                 """,
-                (integration_id, max(1, min(window, 100000)), event_id),
+                (integration_id, event_id),
             ).fetchone()
         return row is not None
 
@@ -404,6 +557,14 @@ class IntegrationStore:
                     integration_id,
                 ),
             )
+            conn.execute(
+                """
+                INSERT INTO integration_poll_history (
+                    integration_id, polled_at, metrics_json
+                ) VALUES (?, ?, ?)
+                """,
+                (integration_id, now, json.dumps(metrics, separators=(",", ":"))),
+            )
 
     def get_event_history(self, owner_id: int, integration_id: str, limit=100):
         self.get(owner_id, integration_id)
@@ -433,6 +594,98 @@ class IntegrationStore:
                 "quality": json.loads(row["quality_json"]),
             }
             for row in rows
+        ]
+
+    def get_dataset_observations(
+        self, owner_id: int, integration_id: str, *, limit=100000
+    ):
+        self.get(owner_id, integration_id)
+        limit = max(1, min(int(limit), 100000))
+        with get_db() as conn:
+            rows = conn.execute(
+                """
+                SELECT record_id, event_id, event_timestamp, source_id, ingested_at,
+                    raw_event_json, normalized_event_json, processed_event_json,
+                    transformations_json, quality_json
+                FROM integration_observations
+                WHERE integration_id = ?
+                ORDER BY event_timestamp DESC, record_id DESC
+                LIMIT ?
+                """,
+                (integration_id, limit),
+            ).fetchall()
+        return [
+            {
+                "record_id": row["record_id"],
+                "event_id": row["event_id"],
+                "timestamp": row["event_timestamp"],
+                "source_id": row["source_id"],
+                "ingested_at": row["ingested_at"],
+                "raw_event": json.loads(row["raw_event_json"]),
+                "normalized_event": json.loads(row["normalized_event_json"]),
+                "processed_event": json.loads(row["processed_event_json"]),
+                "transformations": json.loads(row["transformations_json"]),
+                "quality": json.loads(row["quality_json"]),
+            }
+            for row in reversed(rows)
+        ]
+
+    def count_dataset_observations(self, owner_id: int, integration_id: str):
+        self.get(owner_id, integration_id)
+        with get_db() as conn:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS count FROM integration_observations
+                WHERE integration_id = ?
+                """,
+                (integration_id,),
+            ).fetchone()
+        return row["count"]
+
+    def get_polling_history(self, integration_id: str, limit=1000):
+        limit = max(1, min(int(limit), 100000))
+        with get_db() as conn:
+            rows = conn.execute(
+                """
+                SELECT event_timestamp, source_id, normalized_event_json,
+                    processed_event_json
+                FROM integration_observations
+                WHERE integration_id = ?
+                ORDER BY event_timestamp DESC, record_id DESC
+                LIMIT ?
+                """,
+                (integration_id, limit),
+            ).fetchall()
+        return [
+            {
+                "timestamp": row["event_timestamp"],
+                "source_id": row["source_id"],
+                "normalized_event": json.loads(row["normalized_event_json"]),
+                "processed_event": json.loads(row["processed_event_json"]),
+            }
+            for row in reversed(rows)
+        ]
+
+    def get_poll_history(self, owner_id: int, integration_id: str, limit=200):
+        self.get(owner_id, integration_id)
+        limit = max(1, min(int(limit), 1000))
+        with get_db() as conn:
+            rows = conn.execute(
+                """
+                SELECT poll_id, polled_at, metrics_json
+                FROM integration_poll_history
+                WHERE integration_id = ?
+                ORDER BY poll_id DESC LIMIT ?
+                """,
+                (integration_id, limit),
+            ).fetchall()
+        return [
+            {
+                "poll_id": row["poll_id"],
+                "polled_at": row["polled_at"],
+                **json.loads(row["metrics_json"]),
+            }
+            for row in reversed(rows)
         ]
 
     def _encrypt_credential(self, config: IntegrationConfig):

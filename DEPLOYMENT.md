@@ -143,6 +143,110 @@ Timestamp mapping offers source-time and ingestion-time strategies. Source times
 
 Preprocessing is configured per integration and per target field. Available missing-value strategies are flag/leave unchanged, forward fill, rolling mean/median, and a configured constant. Numeric conversion and range, rolling Z-score, and rolling IQR checks are supported; invalid values are retained and reported, and outliers can be retained, flagged, or quarantined. Transformation reasons and raw/processed records are auditable. Quality scores weight completeness 35%, validity 25%, uniqueness 15%, schema consistency 15%, and timestamp validity 10%; raw and processed scores are stored separately.
 
-The integration event audit stores up to 10,000 records per integration in SQLite. Stream readings are a bounded in-memory window and clear on restart; enabled integrations resume with fresh in-memory rolling state and their saved schema baseline. Run one backend process for this polling/streaming version.
+Unique observations, including original payloads, normalized and processed values, quality evidence, and transformation history, are persisted in SQLite per integration. Repeated event IDs are deduplicated against this durable dataset across polls and restarts. The separate event audit remains capped at 10,000 rows, and the in-memory stream view is bounded. Enabled integrations resume polling after restart and restore rolling preprocessing history from persisted observations. Dataset calculations inspect at most the newest 100,000 observations, and CSV/Parquet exports are currently limited to 100,000 observations per request. SQLite is intended for a single backend process; this version does not provide multi-instance coordination.
 
 Connector limits are a 5-second minimum and 1-hour maximum poll interval, 10-second request timeout, 1 MB response, 500 records per poll, and 25 concurrently active integrations per backend process. Redirects are disabled, DNS results must all be globally routable, and private/local network destinations are rejected to limit SSRF. Requests use direct connections and do not inherit proxy environment variables; deployments with untrusted endpoint owners should also enforce outbound network policy to mitigate DNS-rebinding risks. Failures are isolated per integration and retried with bounded backoff; this is REST polling, not event-driven streaming. For local deterministic dirty-data tests, use the backend mocked-response regression tests rather than exposing a local mock server to the connector.
+
+## 7. Persistent tabular Live Stream datasets
+
+### Architecture change
+
+Before this upgrade, the connector normalized each response into events, then the stream view retained only a bounded in-memory window while the audit table discarded rows beyond its retention limit. Historical API responses therefore could not build a durable analysis dataset.
+
+```mermaid
+flowchart LR
+  A[REST API polling] --> B[Extract and map records]
+  B --> C[Normalize and preprocess]
+  C --> D[Bounded in-memory stream]
+  C --> E[SQLite event audit<br/>10,000-row retention]
+  D --> F[Live Stream UI]
+```
+
+The upgraded path writes unique observations and poll metrics to SQLite, restores numeric history when polling restarts, and lets the UI inspect/export the accumulated raw or processed dataset. Column-oriented responses can be expanded generically by selecting the `columnar` collection format. Time-series gap detection, resampling, and forward-fill interpolation use configured intervals; interpolation is past-only and does not use future observations.
+
+```mermaid
+flowchart LR
+  A[REST polling] --> B[Extract records<br/>record or columnar]
+  B --> C[Normalize and validate]
+  C --> D[Historical preprocessing<br/>dedup, quality, audit]
+  D --> E[(SQLite observations<br/>raw + processed)]
+  D --> F[(SQLite poll metrics)]
+  E --> G[Dataset preview<br/>gaps, schema, distribution]
+  F --> H[Quality trend]
+  G --> I[Live Stream raw/processed tables]
+  H --> I
+  E --> J[CSV or Parquet export]
+  J --> K[Existing Analyze upload workflow]
+```
+
+**Storage choice:** SQLite remains the source of truth for integration configuration, audit records, metrics, and observations, avoiding a second database and new server infrastructure. Parquet is an optional export format (via PyArrow), not the live write store. DuckDB was not added: the current workload uses indexed per-integration inserts and bounded previews, for which SQLite is simpler. For large analytical scans, high write concurrency, or multiple API workers, migrate the observation store to a shared database or partitioned Parquet files and add explicit multi-process poll coordination. Current dataset analysis and exports are capped at 100,000 observations; persistent storage itself has no application-level row cap.
+
+### Real API example: Great Britain Carbon Intensity
+
+The public `https://api.carbonintensity.org.uk/intensity/date` endpoint was checked live without an API key: it returned HTTP 200 and 48 half-hour periods, each with `from`, `to`, `intensity.forecast`, `intensity.actual`, and `intensity.index`. A connector-level live test normalized all 48 records with zero mapping errors. The response did not advertise a rate-limit header, and the reviewed API material did not establish a numeric request limit; keep polling conservative. The endpoint provides half-hourly periods, so use a 30-minute polling interval and expected sample frequency of 1,800 seconds.
+
+Create a REST integration in Live Stream with:
+
+| Setting | Value |
+|---|---|
+| URL | `https://api.carbonintensity.org.uk/intensity/date` |
+| External API authentication | None |
+| Collection path | `data` |
+| Collection format | Records |
+| Event ID path | `from` |
+| Timestamp strategy/path | Source field / `from` |
+| Measurement mappings | `forecast_gco2_kwh: intensity.forecast`; `actual_gco2_kwh: intensity.actual` |
+| Attribute mappings | `intensity_index: intensity.index` |
+| Expected sample interval | `1800` seconds |
+| Poll interval | `1800` seconds |
+
+This external API setting does not replace SCOPOS login: the user still signs in to create, test, and manage the integration. Some recent/forecast periods may have a null `actual` value; leave it missing or configure an explicit preprocessing rule.
+
+### Deterministic dirty-data fixture
+
+`backend/src/mock_sensor_api.py` defines an in-process ASGI sensor API fixture that deterministically emits batches containing missing values, duplicate IDs, outliers, invalid numeric data, a schema change, and a time gap. It is exercised by the backend regression suite using HTTPX's ASGI transport. The fixture is deliberately not exposed as a production route: the connector rejects local/private network targets, and the tests do not weaken that SSRF protection.
+
+Run the time-series and persistence regression tests from PowerShell:
+
+```powershell
+Set-Location backend
+.\.venv\Scripts\python.exe -m unittest discover -s tests -p test_tabular_streams.py
+```
+
+### Local end-to-end setup and checks (Windows PowerShell)
+
+From the repository root, install backend and frontend dependencies and start both development servers in separate terminals:
+
+```powershell
+# Backend terminal
+Set-Location backend
+py -3.12 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+$env:TADAA_JWT_SECRET = (python -c "import secrets; print(secrets.token_urlsafe(32))")
+$env:TADAA_DEV_LOG_OTP = "1"
+# Needed only if external API credentials/headers/query parameters are saved:
+$env:SKOPOS_INTEGRATION_ENCRYPTION_KEY = (python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())")
+uvicorn main:app --reload --host 127.0.0.1 --port 8000
+```
+
+```powershell
+# Frontend terminal
+Set-Location frontend
+npm ci
+$env:VITE_API_URL = "http://127.0.0.1:8000"
+npm run dev -- --host localhost
+```
+
+Keep the JWT secret and, when used, the Fernet key stable across backend restarts. Register through the frontend; local signup codes are printed in the backend terminal when `TADAA_DEV_LOG_OTP=1` is enabled. After signing in, configure and test the Carbon Intensity integration above, save it, start polling, inspect the raw/processed tables and quality trend, then export processed CSV or Parquet. The **Analyze cleaned dataset** action downloads the processed CSV and passes it into the existing Analyze page's upload workflow.
+
+To run the regression suites/build:
+
+```powershell
+Set-Location backend
+.\.venv\Scripts\python.exe -m unittest discover -s tests
+Set-Location ..\frontend
+npm test
+npm run lint
+npm run build
+```
