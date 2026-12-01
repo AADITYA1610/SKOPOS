@@ -51,4 +51,20 @@ describe("REST API guest access", () => {
     fireEvent.click(screen.getByRole("link", { name: "Sign in" }));
     expect(screen.getByText("Return path: /streams")).toBeTruthy();
   });
+
+  it("shows external API and timestamp configuration to signed-in users", () => {
+    useAuth.mockReturnValue({ isAuthenticated: true, ready: true });
+    api.get.mockResolvedValue({ data: [] });
+
+    renderStreamPage();
+    fireEvent.click(screen.getByRole("button", { name: /rest api/i }));
+
+    expect(screen.getByLabelText("HTTP method")).toBeTruthy();
+    expect(screen.getByLabelText("Timestamp strategy")).toBeTruthy();
+    expect(screen.getByLabelText("Source timezone (IANA, for naive times)")).toBeTruthy();
+    expect(screen.getByLabelText("Authentication")).toBeTruthy();
+    expect(screen.getByLabelText("Per-field preprocessing rules (JSON object)")).toBeTruthy();
+    expect(screen.getByRole("option", { name: "Bearer token" })).toBeTruthy();
+    expect(screen.getByRole("option", { name: "API key" })).toBeTruthy();
+  });
 });

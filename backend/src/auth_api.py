@@ -240,6 +240,14 @@ async def get_current_user(
     )
 
 
+async def get_optional_current_user(
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
+) -> Optional[UserOut]:
+    if credentials is None:
+        return None
+    return await get_current_user(credentials)
+
+
 def _find_user_by_login(conn: sqlite3.Connection, login: str) -> Optional[sqlite3.Row]:
     key = login.strip().lower()
     return conn.execute(

@@ -64,6 +64,8 @@ function getErrorMessage(error) {
     return "The backend request timed out. Check that FastAPI is running.";
   }
 
+  if (!error.response && error instanceof Error) return error.message;
+
   return "Could not reach the stream API. Check the backend terminal.";
 }
 
@@ -541,6 +543,7 @@ function ApiIntegrationManager() {
   const [integrations, setIntegrations] = useState([]);
   const [active, setActive] = useState(null);
   const [streamSession, setStreamSession] = useState(null);
+  const [integrationAudit, setIntegrationAudit] = useState(null);
   const [formError, setFormError] = useState("");
   const [notice, setNotice] = useState("");
   const [testResult, setTestResult] = useState(null);
@@ -549,15 +552,29 @@ function ApiIntegrationManager() {
     name: "",
     url: "",
     interval_seconds: "30",
+    method: "GET",
     collection_path: "",
+    timestamp_strategy: "source",
+    timestamp_unit: "auto",
+    source_timezone: "",
+    timezone_path: "",
+    event_id_strategy: "source",
     auth_mode: "none",
     credential: "",
     header_name: "X-API-Key",
+    key_location: "header",
+    key_name: "api_key",
+    request_headers: "{}",
+    query_params: "{}",
+    request_body: "",
+    required_fields: "[]",
     event_id_path: "id",
     timestamp_path: "timestamp",
     source_id_path: "",
     measurement_paths: '{"value":"value"}',
     attribute_paths: "{}",
+    preprocessing_enabled: false,
+    preprocessing_fields: "{}",
   });
 
   const loadIntegrations = useCallback(async () => {
@@ -585,6 +602,7 @@ function ApiIntegrationManager() {
       setIntegrations([]);
       setActive(null);
       setStreamSession(null);
+      setIntegrationAudit(null);
     }
   }, [ready, isAuthenticated, loadIntegrations]);
 
@@ -636,47 +654,108 @@ function ApiIntegrationManager() {
     };
   }, [isAuthenticated, activeSessionId]);
 
+  useEffect(() => {
+    if (!isAuthenticated || !active?.integration_id) {
+      setIntegrationAudit(null);
+      return undefined;
+    }
+
+    let cancelled = false;
+    let timer;
+    async function refreshAudit() {
+      try {
+        const { data } = await api.get(
+          `/integrations/${active.integration_id}/events?limit=20`
+        );
+        if (!cancelled) setIntegrationAudit(data);
+      } catch (requestError) {
+        if (!cancelled) setFormError(getErrorMessage(requestError));
+      } finally {
+        if (!cancelled) timer = setTimeout(refreshAudit, 5000);
+      }
+    }
+
+    refreshAudit();
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [isAuthenticated, active?.integration_id]);
+
   function updateField(event) {
     const { name, value } = event.target;
     setForm((current) => ({ ...current, [name]: value }));
   }
 
   function buildConfig() {
+    const parseJson = (value, label, expectedType) => {
+      let parsed;
+      try {
+        parsed = JSON.parse(value);
+      } catch {
+        throw new Error(`${label} must be valid JSON.`);
+      }
+      if (expectedType === "object" && (!parsed || typeof parsed !== "object" || Array.isArray(parsed))) {
+        throw new Error(`${label} must be a JSON object.`);
+      }
+      if (expectedType === "array" && !Array.isArray(parsed)) {
+        throw new Error(`${label} must be a JSON array.`);
+      }
+      return parsed;
+    };
     let measurementPaths;
     let attributePaths;
+    let requestHeaders;
+    let queryParams;
+    let requestBody;
+    let requiredFields;
+    let preprocessingFields;
     try {
-      measurementPaths = JSON.parse(form.measurement_paths);
-      attributePaths = JSON.parse(form.attribute_paths);
-    } catch {
-      throw new Error("Measurement and attribute mappings must be valid JSON objects.");
-    }
-    if (
-      !measurementPaths ||
-      typeof measurementPaths !== "object" ||
-      Array.isArray(measurementPaths) ||
-      !attributePaths ||
-      typeof attributePaths !== "object" ||
-      Array.isArray(attributePaths)
-    ) {
-      throw new Error("Measurement and attribute mappings must be JSON objects.");
+      measurementPaths = parseJson(form.measurement_paths, "Measurement mappings", "object");
+      attributePaths = parseJson(form.attribute_paths, "Attribute mappings", "object");
+      requestHeaders = parseJson(form.request_headers, "Request headers", "object");
+      queryParams = parseJson(form.query_params, "Query parameters", "object");
+      requiredFields = parseJson(form.required_fields, "Required fields", "array");
+      preprocessingFields = parseJson(form.preprocessing_fields, "Preprocessing rules", "object");
+      requestBody = form.request_body.trim()
+        ? JSON.parse(form.request_body)
+        : null;
+    } catch (parseError) {
+      throw new Error(parseError.message);
     }
 
     return {
       name: form.name,
       url: form.url,
+      method: form.method,
+      request_headers: requestHeaders,
+      query_params: queryParams,
+      request_body: requestBody,
       interval_seconds: Number(form.interval_seconds),
       collection_path: form.collection_path,
+      source_timezone: form.source_timezone || null,
+      timezone_path: form.timezone_path || null,
+      timestamp_unit: form.timestamp_unit,
       auth: {
         mode: form.auth_mode,
         credential: form.auth_mode === "none" ? null : form.credential,
         header_name: form.header_name,
+        key_location: form.key_location,
+        key_name: form.key_name,
       },
       mapping: {
-        event_id_path: form.event_id_path,
-        timestamp_path: form.timestamp_path,
+        event_id_path: form.event_id_strategy === "source" ? form.event_id_path : null,
+        event_id_strategy: form.event_id_strategy,
+        timestamp_path: form.timestamp_strategy === "source" ? form.timestamp_path : null,
+        timestamp_strategy: form.timestamp_strategy,
         source_id_path: form.source_id_path || null,
+        required_fields: requiredFields,
         measurement_paths: measurementPaths,
         attribute_paths: attributePaths,
+      },
+      preprocessing: {
+        enabled: form.preprocessing_enabled,
+        fields: preprocessingFields,
       },
     };
   }
@@ -688,14 +767,12 @@ function ApiIntegrationManager() {
     try {
       const { data } = await api.post("/integrations/test", buildConfig());
       setTestResult(data);
-      setNotice(`Connection succeeded: ${data.event_count} event(s) mapped.`);
-    } catch (requestError) {
-      setFormError(
-        requestError.message === "Measurement and attribute mappings must be valid JSON objects."
-          || requestError.message === "Measurement and attribute mappings must be JSON objects."
-          ? requestError.message
-          : getErrorMessage(requestError)
+      setNotice(
+        `Connection succeeded: ${data.event_count} record(s) fetched; `
+        + `${data.normalized_events.length} normalized successfully.`
       );
+    } catch (requestError) {
+      setFormError(getErrorMessage(requestError));
     }
   }
 
@@ -717,11 +794,7 @@ function ApiIntegrationManager() {
       setTestResult(null);
       await loadIntegrations();
     } catch (requestError) {
-      setFormError(
-        requestError.message.startsWith("Measurement and attribute mappings")
-          ? requestError.message
-          : getErrorMessage(requestError)
-      );
+      setFormError(getErrorMessage(requestError));
     }
   }
 
@@ -731,22 +804,39 @@ function ApiIntegrationManager() {
       name: integration.name,
       url: integration.url,
       interval_seconds: String(integration.interval_seconds),
+      method: integration.method || "GET",
       collection_path: integration.collection_path,
+      timestamp_strategy: integration.mapping.timestamp_strategy || "source",
+      timestamp_unit: integration.timestamp_unit || "auto",
+      source_timezone: integration.source_timezone || "",
+      timezone_path: integration.timezone_path || "",
+      event_id_strategy: integration.mapping.event_id_strategy || "source",
       auth_mode: integration.auth.mode,
       credential: "",
       header_name: integration.auth.header_name,
+      key_location: integration.auth.key_location || "header",
+      key_name: integration.auth.key_name || "api_key",
+      request_headers: "{}",
+      query_params: "{}",
+      request_body: "",
+      required_fields: JSON.stringify(integration.mapping.required_fields || [], null, 2),
       event_id_path: integration.mapping.event_id_path,
       timestamp_path: integration.mapping.timestamp_path,
       source_id_path: integration.mapping.source_id_path || "",
       measurement_paths: JSON.stringify(integration.mapping.measurement_paths, null, 2),
       attribute_paths: JSON.stringify(integration.mapping.attribute_paths, null, 2),
+      preprocessing_enabled: Boolean(integration.preprocessing?.enabled),
+      preprocessing_fields: JSON.stringify(integration.preprocessing?.fields || {}, null, 2),
     });
     setFormError("");
-    setNotice(
+    setNotice([
       integration.auth.credential_configured
-        ? "Enter the credential again before saving this integration."
-        : ""
-    );
+        ? "Enter the external API credential again before saving."
+        : "",
+      integration.request_configured
+        ? "Re-enter any private request headers, query parameters, or body before saving."
+        : "",
+    ].filter(Boolean).join(" "));
     setTestResult(null);
   }
 
@@ -823,6 +913,8 @@ function ApiIntegrationManager() {
       <p className="stream-description">
         Connect multiple JSON REST APIs. Configure a JSON collection path and
         map each source event into SKOPOS fields. Polling runs on the backend.
+        Your SCOPOS sign-in protects this configuration; the Authentication
+        selector below controls credentials sent to the external API.
       </p>
 
       <form className="integration-form" onSubmit={saveIntegration}>
@@ -835,6 +927,13 @@ function ApiIntegrationManager() {
           <label>
             Endpoint URL
             <input name="url" type="url" value={form.url} onChange={updateField} required />
+          </label>
+          <label>
+            HTTP method
+            <select name="method" value={form.method} onChange={updateField}>
+              <option value="GET">GET</option>
+              <option value="POST">POST</option>
+            </select>
           </label>
           <label>
             Poll interval (seconds)
@@ -862,14 +961,27 @@ function ApiIntegrationManager() {
             <select name="auth_mode" value={form.auth_mode} onChange={updateField}>
               <option value="none">None</option>
               <option value="bearer">Bearer token</option>
-              <option value="api_key">API key header</option>
+              <option value="api_key">API key</option>
             </select>
           </label>
           {form.auth_mode === "api_key" && (
-            <label>
-              API key header
-              <input name="header_name" value={form.header_name} onChange={updateField} />
-            </label>
+            <>
+              <label>
+                API key location
+                <select name="key_location" value={form.key_location} onChange={updateField}>
+                  <option value="header">Header</option>
+                  <option value="query">Query parameter</option>
+                </select>
+              </label>
+              <label>
+                API key {form.key_location === "header" ? "header" : "parameter"} name
+                <input
+                  name={form.key_location === "header" ? "header_name" : "key_name"}
+                  value={form.key_location === "header" ? form.header_name : form.key_name}
+                  onChange={updateField}
+                />
+              </label>
+            </>
           )}
           {form.auth_mode !== "none" && (
             <label>
@@ -884,17 +996,69 @@ function ApiIntegrationManager() {
               />
             </label>
           )}
-          <label>
-            Event ID path
-            <input name="event_id_path" value={form.event_id_path} onChange={updateField} required />
+          {form.method === "POST" && (
+            <label className="integration-form__wide">
+              JSON request body
+              <textarea name="request_body" value={form.request_body} onChange={updateField} rows={3} />
+            </label>
+          )}
+          <label className="integration-form__wide">
+            Additional request headers (JSON object)
+            <textarea name="request_headers" value={form.request_headers} onChange={updateField} rows={2} />
+          </label>
+          <label className="integration-form__wide">
+            Query parameters (JSON object)
+            <textarea name="query_params" value={form.query_params} onChange={updateField} rows={2} />
           </label>
           <label>
-            Timestamp path
-            <input name="timestamp_path" value={form.timestamp_path} onChange={updateField} required />
+            Event ID strategy
+            <select name="event_id_strategy" value={form.event_id_strategy} onChange={updateField}>
+              <option value="source">Use source field</option>
+              <option value="content_hash">Content hash</option>
+            </select>
+          </label>
+          {form.event_id_strategy === "source" && (
+            <label>
+              Event ID path
+              <input name="event_id_path" value={form.event_id_path} onChange={updateField} required />
+            </label>
+          )}
+          <label>
+            Timestamp strategy
+            <select name="timestamp_strategy" value={form.timestamp_strategy} onChange={updateField}>
+              <option value="source">Use source timestamp</option>
+              <option value="ingestion">Use ingestion time</option>
+            </select>
+          </label>
+          {form.timestamp_strategy === "source" && (
+            <label>
+              Timestamp path
+              <input name="timestamp_path" value={form.timestamp_path} onChange={updateField} required />
+            </label>
+          )}
+          <label>
+            Numeric timestamp unit
+            <select name="timestamp_unit" value={form.timestamp_unit} onChange={updateField}>
+              <option value="auto">Auto-detect seconds/milliseconds</option>
+              <option value="seconds">Unix seconds</option>
+              <option value="milliseconds">Unix milliseconds</option>
+            </select>
+          </label>
+          <label>
+            Source timezone (IANA, for naive times)
+            <input name="source_timezone" value={form.source_timezone} onChange={updateField} placeholder="America/Denver" />
+          </label>
+          <label>
+            Timezone metadata path (optional)
+            <input name="timezone_path" value={form.timezone_path} onChange={updateField} placeholder="timezone" />
           </label>
           <label>
             Source ID path (optional)
             <input name="source_id_path" value={form.source_id_path} onChange={updateField} />
+          </label>
+          <label className="integration-form__wide">
+            Required source field paths (JSON array)
+            <textarea name="required_fields" value={form.required_fields} onChange={updateField} rows={2} />
           </label>
           <label className="integration-form__wide">
             Measurement mappings (JSON: SKOPOS name → source path)
@@ -914,6 +1078,29 @@ function ApiIntegrationManager() {
               onChange={updateField}
               rows={3}
               spellCheck="false"
+            />
+          </label>
+          <label>
+            Automatic preprocessing
+            <input
+              name="preprocessing_enabled"
+              type="checkbox"
+              checked={form.preprocessing_enabled}
+              onChange={(event) => setForm((current) => ({
+                ...current,
+                preprocessing_enabled: event.target.checked,
+              }))}
+            />
+          </label>
+          <label className="integration-form__wide">
+            Per-field preprocessing rules (JSON object)
+            <textarea
+              name="preprocessing_fields"
+              value={form.preprocessing_fields}
+              onChange={updateField}
+              rows={5}
+              spellCheck="false"
+              placeholder={'{"temperature":{"value_type":"numeric","missing_strategy":"rolling_mean","outlier_method":"range","minimum":-50,"maximum":60,"outlier_action":"flag"}}'}
             />
           </label>
         </div>
@@ -944,8 +1131,30 @@ function ApiIntegrationManager() {
       {notice && <p role="status" className="stream-status">{notice}</p>}
       {testResult && (
         <div className="integration-preview">
-          <strong>Mapped sample events</strong>
-          <pre>{JSON.stringify(testResult.sample_events, null, 2)}</pre>
+          <details>
+            <summary>Raw API response preview</summary>
+            <pre>{JSON.stringify(testResult.raw_response_preview, null, 2)}</pre>
+          </details>
+          <details>
+            <summary>Extracted records</summary>
+            <pre>{JSON.stringify(testResult.extracted_records, null, 2)}</pre>
+          </details>
+          <details open>
+            <summary>Normalized records and mapping results</summary>
+            <pre>{JSON.stringify(testResult.normalized_events, null, 2)}</pre>
+          </details>
+          {testResult.mapping_errors?.length > 0 && (
+            <div className="stream-error">
+              <p>{testResult.mapping_errors.length} record(s) could not be mapped:</p>
+              <ul>
+                {testResult.mapping_errors.map((item) => (
+                  <li key={`${item.index}-${item.error}`}>
+                    Record {item.index + 1}: {item.error}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
         </div>
       )}
 
@@ -964,6 +1173,18 @@ function ApiIntegrationManager() {
               </span>
               {integration.last_error && (
                 <span className="integration-item__error">{integration.last_error}</span>
+              )}
+              <span>
+                Fetched {integration.fetched_records ?? 0}
+                {" · "}new {integration.newly_ingested_records ?? 0}
+                {" · "}duplicates {integration.duplicate_records ?? 0}
+                {" · "}quarantined {integration.quarantined_records ?? 0}
+                {integration.quality?.raw_score != null
+                  ? ` · quality ${integration.quality.raw_score}% raw / ${integration.quality.processed_score}% processed`
+                  : ""}
+              </span>
+              {Object.keys(integration.schema || {}).length > 0 && (
+                <span>Current schema: {JSON.stringify(integration.schema)}</span>
               )}
             </div>
             <div className="integration-item__actions">
@@ -1000,18 +1221,55 @@ function ApiIntegrationManager() {
         <section className="card section">
           <h3 className="card__title">{active.name} · Live events</h3>
           <div className="stream-metrics">
-            <Metric label="Total received" value={streamSession.total_received} />
+            <Metric label="Fetched" value={integrationAudit?.metrics?.fetched_records ?? 0} />
+            <Metric label="New records" value={integrationAudit?.metrics?.newly_ingested_records ?? 0} />
+            <Metric label="Duplicates" value={integrationAudit?.metrics?.duplicate_records ?? 0} />
+            <Metric label="Processed" value={integrationAudit?.metrics?.processed_records ?? 0} />
+            <Metric label="Missing values" value={integrationAudit?.metrics?.missing_values ?? 0} />
+            <Metric label="Invalid values" value={integrationAudit?.metrics?.invalid_values ?? 0} />
+            <Metric label="Outliers" value={integrationAudit?.metrics?.outliers ?? 0} />
+            <Metric label="Quarantined" value={integrationAudit?.metrics?.quarantined_records ?? 0} />
             <Metric label="Recent window" value={streamSession.window_count} />
             <Metric
-              label="Completeness"
+              label="Raw / processed quality"
               value={
-                streamSession.quality_summary?.completeness_percentage == null
+                integrationAudit?.metrics?.quality?.raw_score == null
                   ? "—"
-                  : `${streamSession.quality_summary.completeness_percentage}%`
+                  : `${integrationAudit.metrics.quality.raw_score}% / ${integrationAudit.metrics.quality.processed_score}%`
+              }
+            />
+            <Metric
+              label="Processing latency"
+              value={
+                integrationAudit?.metrics?.processing_latency_ms == null
+                  ? "—"
+                  : `${integrationAudit.metrics.processing_latency_ms.toFixed(1)} ms`
               }
             />
           </div>
+          <GenericMeasurementsChart readings={streamSession.readings ?? []} />
+          <QualityTrendChart events={integrationAudit?.events ?? []} />
           <GenericEventTable readings={streamSession.readings ?? []} />
+          {integrationAudit?.events?.length > 0 && (
+            <details className="integration-audit">
+              <summary>Raw and processed audit trail (latest {integrationAudit.events.length})</summary>
+              {[...integrationAudit.events].reverse().map((entry) => (
+                <article key={entry.record_id}>
+                  <strong>
+                    {entry.event_id} · {entry.duplicate ? "duplicate" : "new"}
+                    {entry.normalized_event?.quarantined ? " · quarantined" : ""}
+                  </strong>
+                  <pre>{JSON.stringify({
+                    raw: entry.raw_event,
+                    normalized: entry.normalized_event?.measurements,
+                    processed: entry.processed_event?.measurements,
+                    transformations: entry.transformations,
+                    quality: entry.quality,
+                  }, null, 2)}</pre>
+                </article>
+              ))}
+            </details>
+          )}
         </section>
       )}
     </div>
@@ -1035,7 +1293,9 @@ function GenericEventTable({ readings }) {
             <th>Event</th>
             <th>Source</th>
             <th>Timestamp</th>
-            {measurementNames.map((name) => <th key={`m-${name}`}>{name}</th>)}
+            {measurementNames.map((name) => (
+              <th key={`m-${name}`}>{name} (raw → processed)</th>
+            ))}
             {attributeNames.map((name) => <th key={`a-${name}`}>{name}</th>)}
           </tr>
         </thead>
@@ -1045,9 +1305,17 @@ function GenericEventTable({ readings }) {
               <td>{reading.event_id}</td>
               <td>{reading.source_id}</td>
               <td>{new Date(reading.timestamp).toLocaleString()}</td>
-              {measurementNames.map((name) => (
-                <td key={`m-${name}`}>{reading.measurements?.[name] ?? "Missing"}</td>
-              ))}
+              {measurementNames.map((name) => {
+                const raw = reading.measurements?.[name];
+                const processed = reading.processed_measurements?.[name] ?? raw;
+                return (
+                  <td key={`m-${name}`}>
+                    {raw == null ? "Missing" : String(raw)}
+                    {" → "}
+                    {processed == null ? "Missing" : String(processed)}
+                  </td>
+                );
+              })}
               {attributeNames.map((name) => (
                 <td key={`a-${name}`}>
                   {reading.attributes?.[name] == null
@@ -1059,6 +1327,76 @@ function GenericEventTable({ readings }) {
           ))}
         </tbody>
       </table>
+    </div>
+  );
+}
+
+function QualityTrendChart({ events }) {
+  const rows = [...events].reverse().map((entry, index) => ({
+    event: index + 1,
+    raw: entry.quality?.raw?.score ?? null,
+    processed: entry.quality?.processed?.score ?? null,
+  }));
+  if (!rows.some((row) => row.raw != null || row.processed != null)) return null;
+
+  return (
+    <div className="stream-chart">
+      <h4>Raw versus processed quality (recent events)</h4>
+      <ResponsiveContainer width="100%" height={200}>
+        <LineChart data={rows}>
+          <CartesianGrid strokeDasharray="3 3" stroke="#30363d" />
+          <XAxis dataKey="event" />
+          <YAxis domain={[0, 100]} />
+          <Tooltip />
+          <Line dataKey="raw" stroke="#f0883e" isAnimationActive={false} />
+          <Line dataKey="processed" stroke="#3fb950" isAnimationActive={false} />
+        </LineChart>
+      </ResponsiveContainer>
+    </div>
+  );
+}
+
+function GenericMeasurementsChart({ readings }) {
+  const measurementNames = [...new Set(
+    readings.flatMap((reading) => Object.keys(reading.processed_measurements ?? reading.measurements ?? {}))
+  )].filter((name) =>
+    readings.some((reading) => {
+      const value = reading.processed_measurements?.[name] ?? reading.measurements?.[name];
+      return typeof value === "number" && Number.isFinite(value);
+    })
+  );
+  if (!measurementNames.length) return null;
+
+  const data = readings.map((reading, index) => {
+    const point = { arrival: index + 1 };
+    measurementNames.forEach((name) => {
+      point[name] = reading.processed_measurements?.[name] ?? reading.measurements?.[name] ?? null;
+    });
+    return point;
+  });
+  const colors = ["#58a6ff", "#3fb950", "#d2a8ff", "#f0883e", "#f778ba"];
+
+  return (
+    <div className="stream-chart">
+      <h4>Processed numerical measurements</h4>
+      <ResponsiveContainer width="100%" height={240}>
+        <LineChart data={data}>
+          <CartesianGrid strokeDasharray="3 3" stroke="#30363d" />
+          <XAxis dataKey="arrival" />
+          <YAxis />
+          <Tooltip />
+          {measurementNames.map((name, index) => (
+            <Line
+              key={name}
+              type="linear"
+              dataKey={name}
+              stroke={colors[index % colors.length]}
+              connectNulls={false}
+              isAnimationActive={false}
+            />
+          ))}
+        </LineChart>
+      </ResponsiveContainer>
     </div>
   );
 }

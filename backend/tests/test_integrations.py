@@ -16,11 +16,13 @@ from src.integration_connector import (
     IntegrationFetchError,
     _validate_destination,
     fetch_events,
+    fetch_response,
     normalize_item,
     resolve_path,
 )
 from src.integration_api import router as integration_router
 from src.integration_models import IntegrationConfig, NormalizedEvent
+from src.realtime_preprocessor import PreprocessingState, process_event
 from src.integration_store import (
     CredentialEncryptionUnavailable,
     IntegrationStore,
@@ -107,23 +109,316 @@ class JsonMappingTests(unittest.TestCase):
 
     def test_rejects_non_numeric_measurement_and_private_destination(self):
         config = build_config()
-        with self.assertRaises(IntegrationFetchError):
-            normalize_item(
-                {
-                    "id": "evt",
-                    "created_at": "2026-11-30T06:24:00Z",
-                    "metrics": {"temperature": "hot"},
-                },
-                config,
-            )
+        event = normalize_item(
+            {
+                "id": "evt",
+                "created_at": "2026-11-30T06:24:00Z",
+                "metrics": {"temperature": "hot"},
+            },
+            config,
+        )
+        self.assertEqual(event.measurements["temperature"], "hot")
         with self.assertRaises(IntegrationFetchError):
             _validate_destination("http://127.0.0.1:8000/data")
+
+    def test_normalizes_timestamp_variants_and_explicit_ingestion_time(self):
+        naive_config = build_config(
+            source_timezone="America/Denver",
+            mapping={
+                "event_id_path": "id",
+                "timestamp_path": "created_at",
+                "measurement_paths": {},
+                "attribute_paths": {},
+            },
+        )
+        naive = normalize_item(
+            {"id": "naive", "created_at": "2025-01-01T12:00:00"},
+            naive_config,
+        )
+        seconds = normalize_item(
+            {"id": "seconds", "created_at": 1735732800},
+            naive_config,
+        )
+        milliseconds = normalize_item(
+            {"id": "millis", "created_at": 1735732800000},
+            naive_config,
+        )
+        self.assertEqual(naive.timestamp.isoformat(), "2025-01-01T19:00:00+00:00")
+        self.assertEqual(seconds.timestamp, milliseconds.timestamp)
+        self.assertEqual(seconds.source_timestamp, 1735732800)
+
+        ingestion_config = build_config(
+            mapping={
+                "event_id_path": "id",
+                "event_id_strategy": "source",
+                "timestamp_strategy": "ingestion",
+                "measurement_paths": {},
+                "attribute_paths": {},
+            },
+        )
+        ingested = normalize_item({"id": "post-1"}, ingestion_config)
+        self.assertEqual(ingested.timestamp_origin, "ingestion")
+        self.assertIsNone(ingested.source_timestamp)
+        self.assertEqual(ingested.timestamp, ingested.ingested_at)
+
+    def test_supports_nested_weather_and_timestamp_free_post_shapes(self):
+        weather_payload = {
+            "timezone": "GMT",
+            "current": {
+                "time": "2025-01-01T12:00",
+                "temperature_2m": 8.5,
+                "relative_humidity_2m": 61,
+            },
+        }
+        weather_config = build_config(
+            collection_path="current",
+            timezone_path="timezone",
+            mapping={
+                "event_id_strategy": "content_hash",
+                "timestamp_path": "time",
+                "measurement_paths": {"temperature": "temperature_2m"},
+                "attribute_paths": {"humidity": "relative_humidity_2m"},
+            },
+        )
+        weather = normalize_item(
+            weather_payload["current"], weather_config, root=weather_payload
+        )
+        self.assertEqual(weather.timestamp.isoformat(), "2025-01-01T12:00:00+00:00")
+        self.assertEqual(weather.measurements, {"temperature": 8.5})
+
+        posts_config = build_config(
+            collection_path="",
+            mapping={
+                "event_id_path": "id",
+                "timestamp_strategy": "ingestion",
+                "attribute_paths": {"title": "title", "body": "body"},
+                "measurement_paths": {},
+            },
+        )
+        post = normalize_item(
+            {"id": 1, "title": "Example", "body": "Post body"},
+            posts_config,
+        )
+        self.assertEqual(post.timestamp_origin, "ingestion")
+        self.assertEqual(post.source_timestamp, None)
+        self.assertEqual(post.attributes["title"], "Example")
+
+    def test_rejects_ambiguous_naive_source_timestamp(self):
+        config = build_config(
+            mapping={
+                "event_id_path": "id",
+                "timestamp_path": "created_at",
+                "measurement_paths": {},
+                "attribute_paths": {},
+            }
+        )
+        with self.assertRaisesRegex(
+            IntegrationFetchError, "explicit source timezone"
+        ):
+            normalize_item(
+                {"id": "naive", "created_at": "2025-01-01T12:00:00"},
+                config,
+            )
+
+    def test_rejects_dst_ambiguous_or_nonexistent_naive_timestamps(self):
+        config = build_config(
+            source_timezone="America/New_York",
+            mapping={
+                "event_id_path": "id",
+                "timestamp_path": "created_at",
+                "measurement_paths": {},
+                "attribute_paths": {},
+            },
+        )
+        with self.assertRaisesRegex(IntegrationFetchError, "Ambiguous"):
+            normalize_item(
+                {"id": "ambiguous", "created_at": "2024-11-03T01:30:00"},
+                config,
+            )
+        with self.assertRaisesRegex(IntegrationFetchError, "nonexistent"):
+            normalize_item(
+                {"id": "nonexistent", "created_at": "2024-03-10T02:30:00"},
+                config,
+            )
+
+
+class RealtimePreprocessingTests(unittest.TestCase):
+    def test_numeric_imputation_requires_a_finite_numeric_constant(self):
+        with self.assertRaisesRegex(ValueError, "finite number"):
+            build_config(
+                preprocessing={
+                    "enabled": True,
+                    "fields": {
+                        "temperature": {
+                            "value_type": "numeric",
+                            "missing_strategy": "constant",
+                            "constant": "unknown",
+                        }
+                    },
+                }
+            )
+
+    def test_invalid_numeric_field_is_retained_and_reported(self):
+        config = build_config(
+            preprocessing={
+                "enabled": True,
+                "fields": {
+                    "temperature": {
+                        "value_type": "numeric",
+                        "invalid_action": "quarantine",
+                    }
+                },
+            }
+        )
+        event = normalize_item(
+            {
+                "id": "bad-reading",
+                "created_at": "2025-01-01T00:00:00Z",
+                "metrics": {"temperature": "not-a-number", "co2": 1},
+            },
+            config,
+        )
+
+        processed, metrics = process_event(
+            event, config, PreprocessingState()
+        )
+
+        self.assertEqual(processed.measurements["temperature"], "not-a-number")
+        self.assertEqual(processed.processed_measurements["temperature"], "not-a-number")
+        self.assertEqual(metrics["invalid_values"], 1)
+        self.assertEqual(metrics["quarantined"], 1)
+        self.assertTrue(processed.quarantined)
+        self.assertEqual(processed.quality["issues"][0]["type"], "invalid_numeric")
+
+    def test_numeric_conversion_improves_processed_validity_with_audit(self):
+        config = build_config(
+            preprocessing={
+                "enabled": True,
+                "fields": {"temperature": {"value_type": "numeric"}},
+            }
+        )
+        event = normalize_item(
+            {
+                "id": "numeric-string",
+                "created_at": "2025-01-01T00:00:00Z",
+                "metrics": {"temperature": "21.5", "co2": 1},
+            },
+            config,
+        )
+
+        processed, _ = process_event(event, config, PreprocessingState())
+
+        self.assertEqual(processed.processed_measurements["temperature"], 21.5)
+        self.assertFalse(processed.quality["raw_valid"])
+        self.assertTrue(processed.quality["processed_valid"])
+        self.assertEqual(
+            processed.transformations[0]["operation"], "numeric_conversion"
+        )
+
+    def test_configured_missing_imputation_records_reason_and_keeps_raw_value(self):
+        config = build_config(
+            preprocessing={
+                "enabled": True,
+                "fields": {
+                    "temperature": {
+                        "value_type": "numeric",
+                        "missing_strategy": "constant",
+                        "constant": 0,
+                    }
+                },
+            }
+        )
+        event = normalize_item(
+            {
+                "id": "missing-reading",
+                "created_at": "2025-01-01T00:00:00Z",
+                "metrics": {"temperature": None, "co2": 1},
+            },
+            config,
+        )
+
+        processed, _ = process_event(event, config, PreprocessingState())
+
+        self.assertIsNone(processed.measurements["temperature"])
+        self.assertEqual(processed.processed_measurements["temperature"], 0)
+        self.assertEqual(processed.transformations[0]["operation"], "constant")
+
+    def test_detects_nested_source_schema_type_changes(self):
+        config = build_config()
+        state = PreprocessingState()
+        first = normalize_item(
+            {
+                "id": "one",
+                "created_at": "2025-01-01T00:00:00Z",
+                "metrics": {"temperature": 20, "co2": 1},
+                "metadata": {"source": "fixture"},
+            },
+            config,
+        )
+        second = normalize_item(
+            {
+                "id": "two",
+                "created_at": "2025-01-01T00:01:00Z",
+                "metrics": {"temperature": 20, "co2": 1},
+                "metadata": {"source": {"name": "fixture"}},
+            },
+            config,
+        )
+        process_event(first, config, state)
+        changed, metrics = process_event(second, config, state)
+
+        self.assertIn(
+            {
+                "type": "type_change",
+                "section": "source",
+                "field": "metadata.source",
+                "from": "string",
+                "to": "object",
+            },
+            metrics["schema_changes"],
+        )
+        self.assertEqual(changed.quality["schema_changes"], metrics["schema_changes"])
+
+    def test_outlier_quarantine_is_explicit_and_preserves_input(self):
+        config = build_config(
+            preprocessing={
+                "enabled": True,
+                "fields": {
+                    "temperature": {
+                        "value_type": "numeric",
+                        "minimum": -10,
+                        "maximum": 50,
+                        "outlier_method": "range",
+                        "outlier_action": "quarantine",
+                    }
+                },
+            }
+        )
+        event = normalize_item(
+            {
+                "id": "hot",
+                "created_at": "2025-01-01T00:00:00Z",
+                "metrics": {"temperature": 100, "co2": 1},
+            },
+            config,
+        )
+
+        processed, metrics = process_event(event, config, PreprocessingState())
+
+        self.assertTrue(processed.quarantined)
+        self.assertEqual(processed.measurements["temperature"], 100)
+        self.assertEqual(processed.processed_measurements["temperature"], 100)
+        self.assertEqual(metrics["quarantined"], 1)
 
     def test_authenticated_credentials_require_https(self):
         with self.assertRaisesRegex(ValueError, "require HTTPS"):
             build_config(
                 url="http://api.example.test/v1",
                 auth={"mode": "bearer", "credential": "token"},
+            )
+        with self.assertRaisesRegex(ValueError, "credentials"):
+            build_config(
+                url="https://api.example.test/v1?client_secret=private-value"
             )
 
 
@@ -143,11 +438,11 @@ class FetchTests(unittest.IsolatedAsyncioTestCase):
             async def aiter_bytes(self):
                 yield json.dumps({
                     "data": {
-                        "items": [{
+                        "items": [[{
                             "id": "a1",
                             "created_at": "2026-11-30T06:24:00Z",
                             "metrics": {"temperature": 19.2, "co2": 420},
-                        }]
+                        }]]
                     }
                 }).encode()
 
@@ -178,6 +473,62 @@ class FetchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(requests[0][0], "GET")
         self.assertEqual(requests[0][2]["Authorization"], "Bearer test-token")
 
+    async def test_post_request_configuration_and_api_key_query_auth(self):
+        requests = []
+
+        class FakeResponse:
+            status_code = 200
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_args):
+                return None
+
+            async def aiter_bytes(self):
+                yield b'{"data":{"items":[]},"message":"echo private-key"}'
+
+        class FakeClient:
+            def __init__(self, **_kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_args):
+                return None
+
+            def stream(self, method, url, **kwargs):
+                requests.append((method, url, kwargs))
+                return FakeResponse()
+
+        config = build_config(
+            method="POST",
+            request_headers={"X-Client": "fixture"},
+            query_params={"page": "2"},
+            request_body={"filter": "recent"},
+            auth={
+                "mode": "api_key",
+                "credential": "private-key",
+                "key_location": "query",
+                "key_name": "access_key",
+            },
+        )
+        with patch("src.integration_connector._validate_destination"), patch(
+            "src.integration_connector.httpx.AsyncClient", FakeClient
+        ):
+            batch = await fetch_response(config, "private-key")
+
+        self.assertEqual(batch["fetched_count"], 0)
+        self.assertEqual(requests[0][0], "POST")
+        self.assertEqual(requests[0][2]["params"], {
+            "page": "2",
+            "access_key": "private-key",
+        })
+        self.assertEqual(requests[0][2]["json"], {"filter": "recent"})
+        self.assertEqual(requests[0][2]["headers"]["X-Client"], "fixture")
+        self.assertNotIn("private-key", json.dumps(batch["raw_response"]))
+
     async def test_rejects_redirects(self):
         class FakeResponse:
             status_code = 302
@@ -206,6 +557,38 @@ class FetchTests(unittest.IsolatedAsyncioTestCase):
         ):
             with self.assertRaisesRegex(IntegrationFetchError, "redirects"):
                 await fetch_events(build_config())
+
+    async def test_rate_limit_preserves_bounded_retry_delay(self):
+        class FakeResponse:
+            status_code = 429
+            headers = {"Retry-After": "7"}
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_args):
+                return None
+
+        class FakeClient:
+            def __init__(self, **_kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_args):
+                return None
+
+            def stream(self, *_args, **_kwargs):
+                return FakeResponse()
+
+        with patch("src.integration_connector._validate_destination"), patch(
+            "src.integration_connector.httpx.AsyncClient", FakeClient
+        ):
+            with self.assertRaises(IntegrationFetchError) as raised:
+                await fetch_response(build_config())
+
+        self.assertEqual(raised.exception.retry_after, 7)
 
 
 class GenericQualityTests(unittest.TestCase):
@@ -280,6 +663,9 @@ class IntegrationPersistenceTests(unittest.TestCase):
     def test_credentials_are_encrypted_and_redacted_per_owner(self):
         config = build_config(
             auth={"mode": "bearer", "credential": "private-token"},
+            request_headers={"X-Private": "private-header"},
+            query_params={"key": "private-query"},
+            request_body={"secret": "private-body"},
         )
         integration_id = self.store.create(1, config)
 
@@ -287,16 +673,67 @@ class IntegrationPersistenceTests(unittest.TestCase):
         polling = self.store.get_for_polling(integration_id)
         with auth_api.get_db() as conn:
             stored = conn.execute(
-                "SELECT encrypted_credential FROM integrations WHERE integration_id = ?",
+                "SELECT encrypted_credential, encrypted_request FROM integrations WHERE integration_id = ?",
                 (integration_id,),
-            ).fetchone()["encrypted_credential"]
+            ).fetchone()
 
         self.assertNotIn("credential", public["auth"])
         self.assertTrue(public["auth"]["credential_configured"])
         self.assertEqual(polling["credential"], "private-token")
-        self.assertNotIn(b"private-token", stored)
+        self.assertNotIn(b"private-token", stored["encrypted_credential"])
+        self.assertNotIn(b"private-header", stored["encrypted_request"])
+        self.assertNotIn(b"private-query", stored["encrypted_request"])
+        self.assertNotIn(b"private-body", stored["encrypted_request"])
+        self.assertEqual(polling["request_headers"]["X-Private"], "private-header")
+        self.assertEqual(polling["query_params"]["key"], "private-query")
+        self.assertNotIn("private-header", json.dumps(public))
         with self.assertRaises(KeyError):
             self.store.get(2, integration_id)
+
+    def test_event_audit_marks_duplicates_and_preserves_both_value_sets(self):
+        integration_id = self.store.create(1, build_config())
+        event = NormalizedEvent(
+            event_id="same-event",
+            timestamp="2025-01-01T00:00:00Z",
+            source_id="fixture",
+            measurements={"value": 1},
+            processed_measurements={"value": 2},
+            raw_event={"value": 1},
+            transformations=[{"operation": "fixture"}],
+        )
+
+        self.assertTrue(
+            self.store.persist_event(
+                integration_id,
+                event,
+                deduplicate=True,
+                deduplication_window=10,
+            )
+        )
+        self.assertFalse(
+            self.store.persist_event(
+                integration_id,
+                event,
+                deduplicate=True,
+                deduplication_window=10,
+            )
+        )
+        records = self.store.get_event_history(1, integration_id, 10)
+        self.assertEqual([record["duplicate"] for record in records], [True, False])
+        self.assertEqual(records[0]["raw_event"], {"value": 1})
+        self.assertEqual(
+            records[0]["processed_event"]["measurements"], {"value": 2}
+        )
+
+    def test_persists_an_explicit_empty_json_request_body(self):
+        integration_id = self.store.create(
+            1,
+            build_config(method="POST", request_body={}),
+        )
+
+        self.assertEqual(
+            self.store.get_for_polling(integration_id)["request_body"], {}
+        )
 
     def test_authenticated_integrations_require_encryption_key(self):
         with patch.dict(os.environ, {}, clear=False):
@@ -325,6 +762,12 @@ class IntegrationPersistenceTests(unittest.TestCase):
             self.assertNotIn("credential", integration["auth"])
             self.assertEqual(client.get("/integrations").json()[0]["integration_id"],
                              integration["integration_id"])
+            self.assertEqual(
+                client.get(
+                    f"/integrations/{integration['integration_id']}/events"
+                ).status_code,
+                200,
+            )
 
             app.dependency_overrides[get_current_user] = lambda: UserOut(
                 id=2, username="other@example.test"
@@ -333,6 +776,12 @@ class IntegrationPersistenceTests(unittest.TestCase):
             self.assertEqual(
                 client.delete(
                     f"/integrations/{integration['integration_id']}"
+                ).status_code,
+                404,
+            )
+            self.assertEqual(
+                client.get(
+                    f"/integrations/{integration['integration_id']}/events"
                 ).status_code,
                 404,
             )
@@ -439,9 +888,16 @@ class IntegrationAuthenticationTests(unittest.TestCase):
                 },
             },
         }
+        response_batch = {
+            "fetched_count": 1,
+            "events": [event],
+            "mapping_errors": [],
+            "raw_response": [],
+            "extracted_records": [],
+        }
         with patch(
-            "src.integration_api.fetch_events",
-            new=AsyncMock(return_value=[event]),
+            "src.integration_api.fetch_response",
+            new=AsyncMock(return_value=response_batch),
         ):
             tested = self.client.post(
                 "/integrations/test", json=config, headers=headers
@@ -464,8 +920,8 @@ class IntegrationAuthenticationTests(unittest.TestCase):
         )
 
         with patch(
-            "src.integration_connector.fetch_events",
-            new=AsyncMock(return_value=[event]),
+            "src.integration_connector.fetch_response",
+            new=AsyncMock(return_value=response_batch),
         ):
             started = self.client.post(
                 f"/integrations/{integration['integration_id']}/start",
@@ -474,7 +930,9 @@ class IntegrationAuthenticationTests(unittest.TestCase):
             self.assertEqual(started.status_code, 200)
             session_id = started.json()["stream_session_id"]
             for _ in range(10):
-                session = self.client.get(f"/streams/sessions/{session_id}").json()
+                session = self.client.get(
+                    f"/streams/sessions/{session_id}", headers=headers
+                ).json()
                 if session["readings"]:
                     break
                 time.sleep(0.02)
@@ -482,6 +940,22 @@ class IntegrationAuthenticationTests(unittest.TestCase):
             self.assertEqual(
                 session["readings"][0]["attributes"]["repository"],
                 "octocat/hello-world",
+            )
+            audit = self.client.get(
+                f"/integrations/{integration['integration_id']}/events",
+                headers=headers,
+            )
+            self.assertEqual(audit.status_code, 200)
+            self.assertEqual(len(audit.json()["events"]), 1)
+            self.assertEqual(
+                audit.json()["events"][0]["normalized_event"]["event_id"],
+                "github-event-1",
+            )
+            self.assertEqual(
+                self.client.get(
+                    f"/integrations/{integration['integration_id']}/events"
+                ).status_code,
+                401,
             )
             stopped = self.client.post(
                 f"/integrations/{integration['integration_id']}/stop",
@@ -495,6 +969,127 @@ class IntegrationAuthenticationTests(unittest.TestCase):
             ).status_code,
             401,
         )
+
+    def test_multiple_pollers_isolate_failures_and_apply_per_source_rules(self):
+        registration = self.client.post(
+            "/auth/register",
+            json={"username": "owner", "password": "valid-password-123"},
+        )
+        headers = {
+            "Authorization": f"Bearer {registration.json()['access_token']}"
+        }
+        event = NormalizedEvent(
+            event_id="dirty-1",
+            timestamp="2025-01-01T00:00:00Z",
+            source_id="fixture",
+            measurements={"temperature": None},
+            raw_event={"temperature": None},
+        )
+        healthy_batch = {
+            "fetched_count": 1,
+            "events": [event],
+            "mapping_errors": [],
+            "raw_response": [],
+            "extracted_records": [],
+        }
+
+        def make_config(name, *, preprocess):
+            return build_config(
+                name=name,
+                preprocessing={
+                    "enabled": preprocess,
+                    "fields": {
+                        "temperature": {
+                            "value_type": "numeric",
+                            "missing_strategy": "constant",
+                            "constant": 18,
+                        }
+                    },
+                },
+                mapping={
+                    "event_id_path": "id",
+                    "timestamp_path": "created_at",
+                    "measurement_paths": {"temperature": "temperature"},
+                    "attribute_paths": {},
+                },
+            ).model_dump(mode="json")
+
+        healthy = self.client.post(
+            "/integrations",
+            json=make_config("Healthy source", preprocess=True),
+            headers=headers,
+        ).json()
+        failing = self.client.post(
+            "/integrations",
+            json=make_config("Failing source", preprocess=False),
+            headers=headers,
+        ).json()
+
+        async def fetch_by_source(config, _credential):
+            if config.name == "Failing source":
+                raise IntegrationFetchError("fixture failure")
+            return healthy_batch
+
+        with patch(
+            "src.integration_connector.fetch_response",
+            new=AsyncMock(side_effect=fetch_by_source),
+        ):
+            first_start = self.client.post(
+                f"/integrations/{healthy['integration_id']}/start",
+                headers=headers,
+            )
+            duplicate_start = self.client.post(
+                f"/integrations/{healthy['integration_id']}/start",
+                headers=headers,
+            )
+            failing_start = self.client.post(
+                f"/integrations/{failing['integration_id']}/start",
+                headers=headers,
+            )
+            self.assertEqual(first_start.status_code, 200)
+            self.assertEqual(duplicate_start.status_code, 200)
+            self.assertEqual(
+                first_start.json()["stream_session_id"],
+                duplicate_start.json()["stream_session_id"],
+            )
+            self.assertEqual(failing_start.status_code, 200)
+
+            for _ in range(25):
+                healthy_audit = self.client.get(
+                    f"/integrations/{healthy['integration_id']}/events",
+                    headers=headers,
+                ).json()
+                sources = self.client.get(
+                    "/integrations", headers=headers
+                ).json()
+                failing_current = next(
+                    item for item in sources
+                    if item["integration_id"] == failing["integration_id"]
+                )
+                if healthy_audit["events"] and failing_current["status"] == "error":
+                    break
+                time.sleep(0.02)
+
+            self.assertEqual(len(healthy_audit["events"]), 1)
+            self.assertEqual(
+                healthy_audit["events"][0]["processed_event"]["measurements"][
+                    "temperature"
+                ],
+                18,
+            )
+            self.assertGreater(
+                healthy_audit["metrics"]["quality"]["processed_score"],
+                healthy_audit["metrics"]["quality"]["raw_score"],
+            )
+            self.assertEqual(failing_current["status"], "error")
+            self.client.post(
+                f"/integrations/{healthy['integration_id']}/stop",
+                headers=headers,
+            )
+            self.client.post(
+                f"/integrations/{failing['integration_id']}/stop",
+                headers=headers,
+            )
 
     def test_authenticated_test_rejects_invalid_urls_and_mapping_shapes(self):
         registration = self.client.post(

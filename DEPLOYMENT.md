@@ -123,14 +123,26 @@ Watch the terminal for `[TADAA DEV OTP] to=... code=...` when you register.
 
 ## 6. User-configured API integrations
 
-The Live Stream page supports multiple user-owned JSON REST integrations. Each integration polls a `GET` endpoint, selects a JSON object or array, and maps each item into a generic SKOPOS event with an event ID, timezone-aware timestamp, source ID, numeric measurements, and optional attributes. Mapping paths use dot-separated object keys and numeric array indexes (for example `data.items` and `events.0.created_at`). A blank collection path treats the response object as one event.
+The Live Stream page supports multiple user-owned REST polling integrations. Each source independently polls a `GET` or `POST` endpoint, selects a JSON object/array using a collection path, maps source fields, and optionally preprocesses records. Paths support dot-separated keys and numeric array indexes (for example `data.items`, `current.temperature_2m`, or `events.0.created_at`). An empty collection path selects a root array or treats a root object as one record.
 
-Supported authentication is none, a bearer token, or an API key in a request header. Authenticated integrations require HTTPS. Configure `SKOPOS_INTEGRATION_ENCRYPTION_KEY` before saving credentials. Generate a Fernet key with:
+The connector supports no external authentication, Bearer tokens, and API keys in headers or query parameters. This is separate from the SCOPOS account login required to create, test, view, or manage integrations. Credentials and private request headers, query parameters, and bodies are encrypted in SQLite. Set one stable Fernet key in the backend environment before saving those values. Generate a key once:
 
-```bash
+```powershell
 python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
 ```
 
-Keep the key in the deployment's secret manager, back it up securely, and retain the same key across restarts. Losing or rotating it without re-encrypting stored credentials prevents SKOPOS from decrypting existing credentials. API responses never return credential values. The test-connection operation fetches a sample without starting polling.
+Save that output in a password manager or secret manager, then set the same value each time the backend starts:
 
-Initial connector limits are a 5-second minimum and 1-hour maximum poll interval, 10-second request timeout, 1 MB JSON response, and 500 events per poll. Redirects and private/local network destinations are rejected. Integration definitions and encrypted credentials persist in the existing SQLite database; stream readings remain in process memory, so a restart clears readings and resumes enabled integrations with new stream sessions. Run one backend process for this in-memory polling/streaming version.
+```powershell
+$env:SKOPOS_INTEGRATION_ENCRYPTION_KEY = "<saved-fernet-key>"
+```
+
+Do not generate a new key on every start. Losing or rotating the key without re-encrypting stored values prevents SKOPOS from decrypting them. API responses and previews do not return configured secrets. Authenticated external API requests require HTTPS.
+
+Timestamp mapping offers source-time and ingestion-time strategies. Source timestamps accept ISO 8601 offsets, Unix seconds, or Unix milliseconds. Naive source timestamps require an explicit IANA source timezone or a mapped timezone field; they are never assigned a guessed timezone. Ingestion time is explicitly marked and does not overwrite the original source timestamp. JSONPlaceholder-style records with no source timestamp should use the ingestion-time strategy.
+
+Preprocessing is configured per integration and per target field. Available missing-value strategies are flag/leave unchanged, forward fill, rolling mean/median, and a configured constant. Numeric conversion and range, rolling Z-score, and rolling IQR checks are supported; invalid values are retained and reported, and outliers can be retained, flagged, or quarantined. Transformation reasons and raw/processed records are auditable. Quality scores weight completeness 35%, validity 25%, uniqueness 15%, schema consistency 15%, and timestamp validity 10%; raw and processed scores are stored separately.
+
+The integration event audit stores up to 10,000 records per integration in SQLite. Stream readings are a bounded in-memory window and clear on restart; enabled integrations resume with fresh in-memory rolling state and their saved schema baseline. Run one backend process for this polling/streaming version.
+
+Connector limits are a 5-second minimum and 1-hour maximum poll interval, 10-second request timeout, 1 MB response, 500 records per poll, and 25 concurrently active integrations per backend process. Redirects and private/local network destinations are rejected to limit SSRF. Failures are isolated per integration and retried with bounded backoff; this is REST polling, not event-driven streaming. For local deterministic dirty-data tests, use the backend mocked-response regression tests rather than exposing a local mock server to the connector.

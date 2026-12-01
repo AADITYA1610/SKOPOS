@@ -3,7 +3,8 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from src.auth_api import UserOut, get_current_user
 from src.integration_connector import (
     IntegrationFetchError,
-    fetch_events,
+    IntegrationPollerCapacityError,
+    fetch_response,
     integration_poller,
 )
 from src.integration_models import IntegrationConfig
@@ -49,17 +50,23 @@ async def test_integration(
         else None
     )
     try:
-        events = await fetch_events(config, credential)
+        batch = await fetch_response(config, credential)
     except IntegrationFetchError as exc:
         raise HTTPException(
             status_code=502,
             detail=f"Connection test failed: {exc!s}",
         ) from exc
     return {
-        "event_count": len(events),
+        "event_count": batch["fetched_count"],
         "sample_events": [
-            event.model_dump(mode="json") for event in events[:5]
+            event.model_dump(mode="json") for event in batch["events"][:5]
         ],
+        "raw_response_preview": batch["raw_response"],
+        "extracted_records": batch["extracted_records"],
+        "normalized_events": [
+            event.model_dump(mode="json") for event in batch["events"][:5]
+        ],
+        "mapping_errors": batch["mapping_errors"][:20],
     }
 
 
@@ -99,6 +106,8 @@ async def start_integration(
         return await integration_poller.start(user.id, integration_id)
     except KeyError:
         raise _not_found() from None
+    except IntegrationPollerCapacityError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
     except CredentialEncryptionUnavailable as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
@@ -110,5 +119,25 @@ async def stop_integration(
 ):
     try:
         return await integration_poller.stop(user.id, integration_id)
+    except KeyError:
+        raise _not_found() from None
+
+
+@router.get("/{integration_id}/events")
+def integration_events(
+    integration_id: str,
+    limit: int = 100,
+    user: UserOut = Depends(get_current_user),
+):
+    try:
+        integration = integration_store.get(user.id, integration_id)
+        return {
+            "integration_id": integration_id,
+            "retention_limit": 10000,
+            "metrics": integration,
+            "events": integration_store.get_event_history(
+                user.id, integration_id, limit
+            ),
+        }
     except KeyError:
         raise _not_found() from None
