@@ -310,6 +310,7 @@ async def fetch_response(config: IntegrationConfig, credential: str | None = Non
         async with httpx.AsyncClient(
             timeout=REQUEST_TIMEOUT_SECONDS,
             follow_redirects=False,
+            trust_env=False,
         ) as client:
             if config.request_body is not None:
                 headers.setdefault("Content-Type", "application/json")
